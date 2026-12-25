@@ -114,6 +114,7 @@ impl Modify for SecurityAddon {
         twofactor::twofactor_validate,
         // SS14 auth broker
         ss14auth::identity,
+        ss14auth::launch,
         ss14auth::session_join,
         ss14auth::session_has_joined,
         ss14auth::user_by_ss14_id,
@@ -170,6 +171,7 @@ impl Modify for SecurityAddon {
             achievements::SetAchievementResponse,
             // SS14 auth schemas
             ss14auth::IdentityResponse,
+            ss14auth::LaunchResponse,
             ss14auth::JoinRequest,
             ss14auth::JoinResponse,
             ss14auth::HasJoinedResponse,

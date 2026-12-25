@@ -409,6 +409,7 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
             format!("{}/ss14auth", base_url),
             routes![
                 ss14auth::identity,
+                ss14auth::launch,
                 ss14auth::session_join,
                 ss14auth::session_has_joined,
                 ss14auth::user_by_ss14_id,

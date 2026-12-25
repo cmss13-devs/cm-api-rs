@@ -12,7 +12,7 @@ use crate::{
 const TOKEN_LIFETIME_HOURS: i64 = 24;
 
 /// Generates a secure 64-character hex token (32 random bytes)
-fn generate_secure_token() -> String {
+pub(crate) fn generate_secure_token() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)

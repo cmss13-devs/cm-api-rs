@@ -32,7 +32,7 @@ CREATE TABLE ban_appeals (
 -- A row is written when the game client registers a connection and deleted when the game
 -- server confirms it; rows older than a few minutes are purged.
 CREATE TABLE ss14_sessions (
-    hash VARCHAR(64) NOT NULL PRIMARY KEY,
+    hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
     ss14_user_id VARCHAR(64) NOT NULL,
     user_name VARCHAR(32) NOT NULL,
     ckey VARCHAR(64) NOT NULL,
@@ -42,7 +42,17 @@ CREATE TABLE ss14_sessions (
     INDEX idx_created_at (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Which SS14 identity each CM account plays CMU-14 as. Written on first join, then fixed.
+-- Short-lived, one-use game tickets. Only the SHA-256 digest is persisted.
+CREATE TABLE ss14_launch_tickets (
+    digest BINARY(32) PRIMARY KEY,
+    ss14_user_id VARCHAR(36) NOT NULL,
+    user_name VARCHAR(32) NOT NULL,
+    ckey VARCHAR(64) NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_created_at (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Which SS14 identity each CM account plays CM14 as. Written on first join, then fixed.
 -- source: 'wizden' = the Space Wizards account linked in the CM portal; 'cm' = an id minted
 -- from the ckey (uuid5 in the cm-ss13.com namespace) for accounts with nothing linked.
 CREATE TABLE ss14_identities (

@@ -1,20 +1,19 @@
 //! Space Station 14 authentication broker.
 //!
-//! Lets a Robust Toolbox (SS14) game server such as CMU-14 accept CM accounts as real logins
+//! Lets a Robust Toolbox (SS14) game server such as CM14 accept CM accounts as real logins
 //! while still accepting Space Wizards accounts. The game server's `auth.server` CVar is pointed
 //! at this module (`https://db.cm-ss13.com/api/ss14auth/`), which implements the two endpoints
 //! the engine calls:
 //!
 //! * `POST api/session/join` — called by the game *client* right before it connects, with the
-//!   player's CM access token in an `Authorization: SS14Auth <token>` header. The token is
-//!   checked against Authentik's `userinfo` endpoint (the same check the CM-SS13 game server does
-//!   for BYOND logins) and the connection hash is recorded for a short time.
+//!   one-use ticket from POST api/launch, or a legacy CM access token. The connection
+//!   hash is recorded for a short time.
 //! * `GET api/session/hasJoined?hash=…&userId=…` — called by the game *server* to confirm a
 //!   connecting player. A recorded hash is answered from our own records. Anything else is
 //!   answered "not valid", or, when `wizden_url` is configured, forwarded unchanged to Space
 //!   Wizards so the broker can also run on its own as a game server's only auth server.
 //!
-//! CMU-14 runs MultiAuthProxy (github.com/AU-14/MultiAuthProxy) as its auth server, which asks
+//! CM14 runs MultiAuthProxy (github.com/AU-14/MultiAuthProxy) as its auth server, which asks
 //! several auth servers at once. There this broker is simply one more entry in its list and
 //! forwarding stays off.
 //!
@@ -39,6 +38,10 @@
 
 use std::net::IpAddr;
 
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use rocket::{
     Request, State,
     http::Status,
@@ -48,7 +51,8 @@ use rocket::{
 use rocket_db_pools::Connection;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use sqlx::Row;
+use sha2::Sha256;
+use sqlx::{Connection as _, Row};
 use utoipa::ToSchema;
 
 use crate::{Cmapi, Config, player::validate_auth_header};
@@ -365,6 +369,7 @@ async fn fetch_userinfo(
 ) -> Result<AuthentikUserInfo, (Status, Json<Ss14AuthError>)> {
     let response = reqwest::Client::new()
         .get(url)
+        .timeout(std::time::Duration::from_secs(10))
         .bearer_auth(token)
         .send()
         .await
@@ -402,6 +407,56 @@ async fn fetch_userinfo(
     })
 }
 
+// Steam/Authenticate issues a CM database token. Never send it to OIDC userinfo.
+async fn steam_userinfo(
+    config: &Config,
+    db: &mut Connection<Cmapi>,
+    token: &str,
+) -> Result<AuthentikUserInfo, (Status, Json<Ss14AuthError>)> {
+    let invalid = || {
+        error(
+            Status::Unauthorized,
+            "invalid_token",
+            "Sign in through Steam again",
+        )
+    };
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let steam_id = crate::token::validate_token(db, token)
+        .await
+        .map_err(|_| invalid())?;
+    let authentik = config.authentik.as_ref().ok_or_else(|| {
+        error(
+            Status::ServiceUnavailable,
+            "not_configured",
+            "Authentik is not configured",
+        )
+    })?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|_| {
+            error(
+                Status::InternalServerError,
+                "client_error",
+                "Cannot contact Authentik",
+            )
+        })?;
+    let user = crate::authentik::get_user_by_attribute(&client, authentik, "steam_id", &steam_id)
+        .await
+        .map_err(|_| invalid())?;
+    if !user.is_active || user.attributes["steam_id"].as_str() != Some(steam_id.as_str()) {
+        return Err(invalid());
+    }
+    Ok(AuthentikUserInfo {
+        sub: user.uuid.filter(|id| !id.is_empty()).ok_or_else(invalid)?,
+        preferred_username: Some(user.username),
+        ckey: user.attributes["ckey"].as_str().map(str::to_owned),
+        ss14_user_id: user.attributes["ss14_user_id"].as_str().map(str::to_owned),
+    })
+}
+
 /// The CM account behind a launcher token, with its SS14 identity resolved.
 async fn account_for_token(
     config: &Config,
@@ -409,7 +464,17 @@ async fn account_for_token(
     db: &mut Connection<Cmapi>,
     token: &str,
 ) -> Result<(Identity, String), (Status, Json<Ss14AuthError>)> {
-    let info = fetch_userinfo(&userinfo_url(config, ss14)?, token).await?;
+    let info = match token.strip_prefix("steam:") {
+        Some(token) => steam_userinfo(config, db, token).await?,
+        None if token.starts_with("cm14_") => {
+            return Err(error(
+                Status::Unauthorized,
+                "invalid_token",
+                "A game ticket cannot start another session",
+            ));
+        }
+        None => fetch_userinfo(&userinfo_url(config, ss14)?, token).await?,
+    };
 
     let ckey = info
         .ckey
@@ -417,7 +482,16 @@ async fn account_for_token(
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| info.sub.clone());
+        .unwrap_or_else(|| {
+            normalise_user_id(&info.sub).map_or_else(|| info.sub.clone(), |id| id.replace('-', ""))
+        });
+    if ckey.trim().is_empty() || ckey.len() > 64 {
+        return Err(error(
+            Status::Unauthorized,
+            "invalid_account",
+            "Invalid CM account",
+        ));
+    }
     let user_name = ss14_username(
         info.ckey.as_deref(),
         info.preferred_username.as_deref(),
@@ -455,6 +529,66 @@ pub async fn identity(
     }))
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchResponse {
+    user_id: String,
+    user_name: String,
+    ticket: String,
+}
+
+fn storage_error(_: sqlx::Error) -> (Status, Json<Ss14AuthError>) {
+    error(
+        Status::InternalServerError,
+        "database_error",
+        "SS14 session storage unavailable",
+    )
+}
+
+/// Exchange an OIDC token or steam:<CM Steam access token> for one game connection.
+#[utoipa::path(
+    post, path = "/api/ss14auth/api/launch", tag = "SS14 Auth",
+    responses((status = 200, description = "One-use game ticket", body = LaunchResponse)),
+    security(("ss14_auth_token" = []))
+)]
+#[post("/api/launch")]
+pub async fn launch(
+    token: Ss14AuthToken,
+    config: &State<Config>,
+    mut db: Connection<Cmapi>,
+) -> Result<Json<LaunchResponse>, (Status, Json<Ss14AuthError>)> {
+    let ss14 = ss14auth_config(config)?;
+    let (identity, user_name) = account_for_token(config, ss14, &mut db, &token.0).await?;
+    let ticket = format!("cm14_{}", crate::token::generate_secure_token());
+    sqlx::query("DELETE FROM ss14_launch_tickets WHERE created_at <= NOW() - INTERVAL 5 MINUTE")
+        .execute(&mut **db)
+        .await
+        .map_err(storage_error)?;
+    sqlx::query("INSERT INTO ss14_launch_tickets (digest, ss14_user_id, user_name, ckey) VALUES (?, ?, ?, ?)")
+        .bind(Sha256::digest(ticket.as_bytes()).to_vec())
+        .bind(&identity.ss14_user_id)
+        .bind(&user_name)
+        .bind(&identity.ckey)
+        .execute(&mut **db).await.map_err(storage_error)?;
+    Ok(Json(LaunchResponse {
+        user_id: identity.ss14_user_id,
+        user_name,
+        ticket,
+    }))
+}
+
+// The client posts standard padded Base64. The server queries unpadded Base64URL.
+fn session_key(hash: &str) -> Option<String> {
+    if !matches!(hash.len(), 43 | 44) {
+        return None;
+    }
+    let bytes = STANDARD
+        .decode(hash)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(hash))
+        .ok()?;
+    (bytes.len() == 32).then(|| URL_SAFE_NO_PAD.encode(bytes))
+}
+
 /// POST /ss14auth/api/session/join - the game client registers an upcoming connection
 #[utoipa::path(
     post,
@@ -477,56 +611,76 @@ pub async fn session_join(
 ) -> Result<Json<JoinResponse>, (Status, Json<Ss14AuthError>)> {
     let ss14 = ss14auth_config(config)?;
 
-    if !is_valid_hash(&request.hash) {
-        return Err(error(Status::BadRequest, "invalid_hash", "Malformed hash"));
+    let hash = session_key(&request.hash)
+        .ok_or_else(|| error(Status::BadRequest, "invalid_hash", "Malformed hash"))?;
+    if request
+        .hwid
+        .as_ref()
+        .is_some_and(|id| id.len() > 255 || STANDARD.decode(id).is_err())
+    {
+        return Err(error(
+            Status::BadRequest,
+            "invalid_hwid",
+            "Malformed hardware ID",
+        ));
     }
-
-    let (identity, user_name) = account_for_token(config, ss14, &mut db, &token.0).await?;
-    let user_id = identity.ss14_user_id.as_str();
-    let ckey = identity.ckey.as_str();
-
     purge_expired(&mut db).await;
-
+    // Resolve legacy credentials outside the transaction so no locks span a network call.
+    let legacy = if token.0.starts_with("cm14_") {
+        None
+    } else {
+        Some(account_for_token(config, ss14, &mut db, &token.0).await?)
+    };
+    let mut tx = db.begin().await.map_err(storage_error)?;
+    let (user_id, user_name, ckey) = if let Some((identity, name)) = legacy {
+        (identity.ss14_user_id, name, identity.ckey)
+    } else {
+        let digest = Sha256::digest(token.0.as_bytes()).to_vec();
+        let account = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT ss14_user_id, user_name, ckey FROM ss14_launch_tickets
+             WHERE digest = ? AND created_at > NOW() - INTERVAL 5 MINUTE FOR UPDATE",
+        )
+        .bind(&digest)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?
+        .ok_or_else(|| {
+            error(
+                Status::Unauthorized,
+                "invalid_ticket",
+                "Launch the game again",
+            )
+        })?;
+        sqlx::query("DELETE FROM ss14_launch_tickets WHERE digest = ?")
+            .bind(digest)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        account
+    };
     sqlx::query(
-        r#"
-        INSERT INTO ss14_sessions (hash, ss14_user_id, user_name, ckey, hwid, created_at)
-        VALUES (?, ?, ?, ?, ?, NOW())
-        ON DUPLICATE KEY UPDATE
-            ss14_user_id = VALUES(ss14_user_id),
-            user_name = VALUES(user_name),
-            ckey = VALUES(ckey),
-            hwid = VALUES(hwid),
-            created_at = NOW()
-        "#,
+        "INSERT INTO ss14_sessions (hash, ss14_user_id, user_name, ckey, hwid, created_at)
+         VALUES (?, ?, ?, ?, ?, NOW())",
     )
-    .bind(&request.hash)
-    .bind(user_id)
+    .bind(hash)
+    .bind(&user_id)
     .bind(&user_name)
     .bind(ckey)
     .bind(request.hwid.as_deref())
-    .execute(&mut **db)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        error(
-            Status::InternalServerError,
-            "database_error",
-            format!("Failed to record session: {e}"),
-        )
-    })?;
-
-    Ok(Json(JoinResponse {
-        user_id: user_id.to_string(),
-        user_name,
-    }))
+    .map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
+    Ok(Json(JoinResponse { user_id, user_name }))
 }
 
 fn identity_from_row(row: &sqlx::mysql::MySqlRow) -> Identity {
-    let created: chrono::NaiveDateTime = row.get("created_at");
+    let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
     Identity {
         ckey: row.get("ckey"),
         ss14_user_id: row.get("ss14_user_id"),
         source: row.get("source"),
-        created_time: created.and_utc().to_rfc3339(),
+        created_time: created.to_rfc3339(),
     }
 }
 
@@ -536,7 +690,7 @@ async fn find_identity(
     value: &str,
 ) -> Result<Option<Identity>, (Status, Json<Ss14AuthError>)> {
     let sql = format!(
-        "SELECT ckey, ss14_user_id, source, created_at FROM ss14_identities WHERE {column} = ?"
+        "SELECT ckey, ss14_user_id, CAST(source AS CHAR) AS source, created_at FROM ss14_identities WHERE {column} = ?"
     );
     sqlx::query(&sql)
         .bind(value)
@@ -644,40 +798,35 @@ pub async fn session_has_joined(
         return Ok(Json(HasJoinedResponse::invalid()));
     }
 
-    // A CM login we recorded ourselves. Single use: the row is deleted once answered.
+    // Serialize concurrent confirmations. Release the row lock before any upstream call.
+    let mut tx = db.begin().await.map_err(storage_error)?;
     let row = sqlx::query(
-        r#"
-        SELECT ss14_user_id, user_name, hwid
-        FROM ss14_sessions
-        WHERE hash = ? AND created_at > NOW() - INTERVAL ? SECOND
-        "#,
+        "SELECT s.ss14_user_id, s.user_name, s.hwid, i.created_at
+         FROM ss14_sessions s JOIN ss14_identities i ON i.ss14_user_id = s.ss14_user_id
+         WHERE s.hash = ? AND s.created_at > NOW() - INTERVAL ? SECOND FOR UPDATE",
     )
     .bind(&hash)
     .bind(SESSION_LIFETIME_SECONDS)
-    .fetch_optional(&mut **db)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| {
-        error(
-            Status::InternalServerError,
-            "database_error",
-            format!("Failed to look up session: {e}"),
-        )
-    })?;
-
+    .map_err(storage_error)?;
     if let Some(row) = row {
         let ss14_user_id: String = row.get("ss14_user_id");
         let user_name: String = row.get("user_name");
         let hwid: Option<String> = row.get("hwid");
 
-        let _ = sqlx::query("DELETE FROM ss14_sessions WHERE hash = ?")
-            .bind(&hash)
-            .execute(&mut **db)
-            .await;
-
+        let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
         // The id the client claimed has to be the one its token belongs to.
         if !ss14_user_id.eq_ignore_ascii_case(userId.trim()) {
             return Ok(Json(HasJoinedResponse::invalid()));
         }
+
+        sqlx::query("DELETE FROM ss14_sessions WHERE hash = ?")
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
 
         return Ok(Json(HasJoinedResponse {
             is_valid: true,
@@ -685,7 +834,7 @@ pub async fn session_has_joined(
                 user_name,
                 user_id: ss14_user_id,
                 patron_tier: None,
-                created_time: chrono::Utc::now().to_rfc3339(),
+                created_time: created.to_rfc3339(),
             }),
             connection_data: Some(HasJoinedConnectionData {
                 hwids: hwid.into_iter().collect(),
@@ -694,6 +843,8 @@ pub async fn session_has_joined(
         }));
     }
 
+    tx.commit().await.map_err(storage_error)?;
+    drop(db);
     // Not ours. Behind a multi-auth proxy that is the end of it; standalone, ask Space Wizards.
     match ss14.wizden_base() {
         Some(wizden) => forward_has_joined(&wizden, &hash, &userId, serverUrl.as_deref()).await,
@@ -1018,6 +1169,19 @@ mod tests {
     }
 
     #[test]
+    fn client_and_server_use_the_same_session_key() {
+        let bytes = [0xfb; 32];
+        let client = STANDARD.encode(bytes);
+        let server = URL_SAFE_NO_PAD.encode(bytes);
+        assert!(client.contains('+') && client.contains('/') && client.ends_with('='));
+        assert_eq!(session_key(&client).as_deref(), Some(server.as_str()));
+        assert_eq!(session_key(&server).as_deref(), Some(server.as_str()));
+        assert_eq!(session_key(&STANDARD.encode([0; 31])), None);
+        assert_eq!(session_key(&STANDARD.encode([0; 33])), None);
+        assert_eq!(session_key(&"!".repeat(44)), None);
+    }
+
+    #[test]
     fn hashes_are_validated() {
         assert!(is_valid_hash("abcDEF123-_="));
         assert!(!is_valid_hash(""));
@@ -1036,6 +1200,83 @@ mod tests {
 
         let invalid = serde_json::to_value(HasJoinedResponse::invalid()).unwrap();
         assert_eq!(invalid, serde_json::json!({"isValid": false}));
+    }
+
+    // Run only against an isolated, disposable database with schema/cmapi.sql loaded.
+    #[rocket::async_test]
+    #[ignore = "requires CM14_TEST_DB"]
+    async fn ticket_and_session_are_consumed_once() {
+        use rocket::http::{ContentType, Header};
+        use rocket::local::asynchronous::Client;
+        use rocket_db_pools::Database;
+
+        let url = std::env::var("CM14_TEST_DB").unwrap();
+        let pool = sqlx::MySqlPool::connect(&url).await.unwrap();
+        let config = Config {
+            ss14auth: Some(Ss14AuthConfig {
+                wizden_url: None,
+                userinfo_url: None,
+                allowed_server_ips: vec![],
+                trust: 1.0,
+            }),
+            ..Config::default()
+        };
+        let app = rocket::custom(rocket::Config::figment().merge(("databases.cmapi.url", url)))
+            .manage(config)
+            .attach(Cmapi::init())
+            .mount("/", rocket::routes![session_join, session_has_joined]);
+        let client = Client::tracked(app).await.unwrap();
+        let ckey = crate::token::generate_secure_token();
+        let id = cm_identity_id(&ckey);
+        let ticket = format!("cm14_{}", crate::token::generate_secure_token());
+        sqlx::query("INSERT INTO ss14_identities (ckey,ss14_user_id,source) VALUES (?,?,'cm')")
+            .bind(&ckey)
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO ss14_launch_tickets (digest,ss14_user_id,user_name,ckey) VALUES (?,?,'Marine',?)")
+            .bind(Sha256::digest(ticket.as_bytes()).to_vec()).bind(&id).bind(&ckey)
+            .execute(&pool).await.unwrap();
+        let hash = rand::random::<[u8; 32]>();
+        let join = || {
+            client
+                .post("/api/session/join")
+                .header(Header::new("Authorization", format!("SS14Auth {ticket}")))
+                .header(ContentType::JSON)
+                .body(serde_json::json!({"hash": STANDARD.encode(hash), "hwid":"AAAA"}).to_string())
+                .dispatch()
+        };
+        assert_eq!(join().await.status(), Status::Ok);
+        assert_eq!(join().await.status(), Status::Unauthorized);
+        let check = |user: &str| {
+            client
+                .get(format!(
+                    "/api/session/hasJoined?hash={}&userId={user}",
+                    URL_SAFE_NO_PAD.encode(hash)
+                ))
+                .dispatch()
+        };
+        let wrong = check("00000000-0000-0000-0000-000000000000").await;
+        assert!(
+            !wrong
+                .into_json::<HasJoinedResponse>()
+                .await
+                .unwrap()
+                .is_valid
+        );
+        let (a, b) = tokio::join!(check(&id), check(&id));
+        let a = a.into_json::<HasJoinedResponse>().await.unwrap();
+        let b = b.into_json::<HasJoinedResponse>().await.unwrap();
+        assert_ne!(a.is_valid, b.is_valid);
+        let accepted = if a.is_valid { a } else { b };
+        assert_eq!(accepted.user_data.unwrap().user_id, id);
+        assert_eq!(accepted.connection_data.unwrap().hwids, ["AAAA"]);
+        sqlx::query("DELETE FROM ss14_identities WHERE ckey=?")
+            .bind(ckey)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     /// Forwarding to Space Wizards with an unknown hash must come back as a well-formed

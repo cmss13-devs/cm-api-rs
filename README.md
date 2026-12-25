@@ -92,9 +92,9 @@ webhook_secret = "discourse-webhook-secret"              # (optional) webhook au
 
 #### Space Station 14 Authentication Broker
 
-Lets SS14 game servers (CMU-14) accept CM accounts as real logins alongside Space Wizards
+Lets SS14 game servers (CM14) accept CM accounts as real logins alongside Space Wizards
 accounts, whether the player signed into the launcher with a password or through Steam.
-CMU-14's auth server is [MultiAuthProxy](https://github.com/AU-14/MultiAuthProxy), which asks
+CM14's auth server is [MultiAuthProxy](https://github.com/AU-14/MultiAuthProxy), which asks
 several auth servers for every login; add this broker to its `AuthServers` list and restart it.
 Nothing changes on the game server itself:
 
@@ -126,10 +126,17 @@ Which SS14 identity a CM account gets is decided on its first join and kept in `
 
 Endpoints, all under `/api/ss14auth/`:
 
+- `POST api/launch` (launcher) takes `Authorization: SS14Auth <OIDC access token>` or
+  `Authorization: SS14Auth steam:<CM access token from /api/Steam/Authenticate>`.
+  The second form uses the existing CM token table and active Authentik account.
+  It never accepts a Steam ID supplied by the launcher as proof of identity.
+  The response contains `userId`, `userName` and a five-minute, one-use `ticket`.
+  Only the ticket goes into the game process as `ROBUST_AUTH_TOKEN`.
 - `GET api/identity` (launcher, `Authorization: SS14Auth <CM access token>`): the identity the
   account will play as, which the launcher passes to the game before it starts.
-- `POST api/session/join` (game client, `Authorization: SS14Auth <CM access token>`): validates
-  the token against Authentik `userinfo`, resolves the identity, records the connection hash.
+- `POST api/session/join` (game client) accepts `Authorization: SS14Auth <ticket>`.
+  It consumes the ticket and records the connection hash in one transaction. Direct
+  CM access tokens remain supported for older integrations.
 - `GET api/session/hasJoined` (game server via the proxy): answers recorded CM logins; anything
   else is "not valid" so the proxy's other auth servers answer for Space Wizards players. With
   `wizden_url` set, unknown logins are forwarded instead.
@@ -138,8 +145,23 @@ Endpoints, all under `/api/ss14auth/`:
 - `GET user-by-ss14-id/<id>` (API bearer token): the CM ckey behind an SS14 user id, for
   applying CM bans and whitelists in game.
 
-Requires the `ss14_identities` and `ss14_sessions` tables from `backend/schema/cmapi.sql`.
-Session rows live for about 90 seconds and are single use.
+Before rollout, apply the three `ss14_*` table definitions in `backend/schema/cmapi.sql`
+to the CM API database. Steam also needs the existing `steam_tokens` table. If the
+earlier draft schema is already installed, add only `ss14_launch_tickets` and run
+`ALTER TABLE ss14_sessions MODIFY hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL;`.
+Session rows are valid for 90 seconds and can be confirmed only once.
+
+Only trusted portal workflows should set the Authentik `steam_id`, `ckey` and
+`ss14_user_id` attributes. Require proof of ownership before setting a linked Wizden ID.
+Ensure OIDC userinfo returns matching claims, with the account UUID as `sub` for
+accounts without a ckey. Check the mapping before first use because IDs persist.
+Expose the launcher and client routes over HTTPS. Restrict `hasJoined` to the game
+server or proxy and verify the client IP seen by Rocket behind any reverse proxy.
+
+For a database-backed regression test, load the schema into a disposable MariaDB
+database, set `CM14_TEST_DB` to its MySQL URL and run
+`cargo test --locked ticket_and_session_are_consumed_once -- --ignored` from `backend/`.
+This test writes temporary fixture rows and needs no external account.
 
 #### Discord Bot Integration
 
