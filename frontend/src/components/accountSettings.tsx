@@ -727,6 +727,9 @@ const LinkedSourceRow: React.FC<{
   };
 
   const handleUnlinkClick = async () => {
+    if (source.slug === "ss14" && !window.confirm(
+      "Unlinking stops CM14 launcher access to this profile. Your progress stays with the same Wizden account. Reconnect that account to restore access."
+    )) return;
     setUnlinking(true);
     await onUnlink();
     setUnlinking(false);
@@ -774,6 +777,9 @@ const AvailableSourceRow: React.FC<{
   authentikBaseUrl: string;
 }> = ({ source, authentikBaseUrl }) => {
   const handleLink = () => {
+    if (source.slug === "ss14" && !window.confirm(
+      "Link the Wizden account that owns your CM14 characters and playtime. If you already played with a separate CM profile, contact staff to migrate it."
+    )) return;
     window.location.href = `${authentikBaseUrl}/source/oauth/login/${source.slug}/`;
   };
 

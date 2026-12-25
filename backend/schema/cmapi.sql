@@ -52,12 +52,28 @@ CREATE TABLE ss14_launch_tickets (
     INDEX idx_created_at (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Which SS14 identity each CM account plays CM14 as. Written on first join, then fixed.
+-- cm_user_id is the Authentik UUID. Never use a mutable ckey to recover a link.
 -- source: 'wizden' = the Space Wizards account linked in the CM portal; 'cm' = an id minted
--- from the ckey (uuid5 in the cm-ss13.com namespace) for accounts with nothing linked.
+-- from the Authentik UUID (uuid5 in the cm-ss13.com namespace) for accounts with nothing linked.
 CREATE TABLE ss14_identities (
+    cm_user_id VARCHAR(36) UNIQUE,
+    user_name VARCHAR(32),
+    profile_created_at TIMESTAMP NULL,
+    pending_user_id VARCHAR(36) UNIQUE,
+    suspended BOOLEAN NOT NULL DEFAULT FALSE,
+    last_login_at TIMESTAMP NULL,
+    next_check_at TIMESTAMP NULL,
+    INDEX idx_refresh (next_check_at),
+    INDEX idx_user_name (user_name),
     ckey VARCHAR(64) NOT NULL PRIMARY KEY,
     ss14_user_id VARCHAR(36) NOT NULL UNIQUE,
     source ENUM('wizden', 'cm') NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE ss14_name_history (
+    ss14_user_id VARCHAR(36) NOT NULL,
+    old_name VARCHAR(32) NOT NULL,
+    changed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_alias (ss14_user_id, changed_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

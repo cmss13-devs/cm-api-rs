@@ -268,6 +268,7 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
         .manage(connections::TraceCache::default())
         .attach(Cmdb::init())
         .attach(Cmapi::init())
+        .attach(AdHoc::on_liftoff("CM14 profile refresh", ss14auth::refresh_names))
         .attach(AdHoc::config::<Config>())
         .attach(Cors::new(allowed_origin));
 

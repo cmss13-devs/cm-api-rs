@@ -115,14 +115,34 @@ allowed_server_ips = ["203.0.113.10"]   # hosts allowed to call hasJoined (the p
 # trust = 1.0
 ```
 
-Which SS14 identity a CM account gets is decided on its first join and kept in `ss14_identities`:
+The CM portal already lists linked accounts at `/account`. Configure a trusted
+Authentik OAuth/OIDC source with slug `ss14` for Space Wizards. Require an authenticated
+CM session and proof of the Wizden account. Map the verified, stable game UUID to the
+connection identifier. Disable automatic matches by email or username and verify the
+mapping against a real staging account. The service account needs read access to users
+and their OAuth connections. The browser login must provide the Authentik user UUID as
+`sub`. Steam requires both the validated CM token and a matching Steam connection.
+Keep Steam and ckey attributes controlled by trusted workflows.
 
-- A CM account with a Space Wizards account linked in the CM portal plays as that account, so
-  the player is the same person on the server whichever login they use.
-- Any other CM account gets its own id (a UUID v5 of the ckey) with the ckey as username. No
-  setup is needed; Steam players in particular can join straight away.
-- Linking a Wizden account later does not change an identity that has already joined. To merge
-  a player's history, change their `ss14_identities` row by hand.
+- The broker uses the Authentik UUID as the CM owner. A verified link plays as the
+  Wizden UUID, with the Wizden username and account creation date. A public name
+  lookup cannot create a link. The broker ignores user-supplied SS14 attributes.
+- An unlinked first launch returns 428. Offer **Link Space Station 14** and retry
+  after authorization. Only an explicit `POST api/launch?create_cm=true` creates a
+  separate profile. Its game UUID is derived once from the immutable CM owner.
+- A changed or removed Wizden link locks CM access (410). Restore the same link.
+  Conflicts return 409. A later link from a CM-only profile locks the original
+  profile for review (423). It records the verified target, invalidates outstanding
+  CM tickets and sessions and refuses to select a different target automatically.
+  Use the CM14 repository's `Tools/_CMU14/migrate_account.py` and migration runbook
+  in `Docs/client-compatibility.md` for profiles with history.
+- The background worker checks one due linked account every five seconds. It
+  queries `https://auth.spacestation14.com/api/query/userid` directly, without CM
+  credentials. Set `profile_url` to a trusted HTTPS base for staging. A successful
+  check schedules the next one in 24 hours. Failures preserve the verified name and
+  retry in 15 minutes. Accounts inactive for 30 days resume checks after a CM login.
+  Keep `ss14_name_history` restricted and apply your retention policy. Name searches
+  return only an unambiguous current match.
 
 Endpoints, all under `/api/ss14auth/`:
 
@@ -145,23 +165,33 @@ Endpoints, all under `/api/ss14auth/`:
 - `GET user-by-ss14-id/<id>` (API bearer token): the CM ckey behind an SS14 user id, for
   applying CM bans and whitelists in game.
 
-Before rollout, apply the three `ss14_*` table definitions in `backend/schema/cmapi.sql`
-to the CM API database. Steam also needs the existing `steam_tokens` table. If the
-earlier draft schema is already installed, add only `ss14_launch_tickets` and run
+For a new installation apply the four `ss14_*` definitions in `backend/schema/cmapi.sql`.
+Steam also uses the existing `steam_tokens` table. For an upgrade, stop the broker,
+back up the database and expire existing sessions and tickets. If upgrading from the
+draft without launch tickets, add `ss14_launch_tickets` from that schema and run
 `ALTER TABLE ss14_sessions MODIFY hash VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL;`.
-Session rows are valid for 90 seconds and can be confirmed only once.
+Then apply `backend/schema/upgrade_ss14_links.sql` once to the older schema.
+Do not run the upgrade on a fresh schema.
 
-Only trusted portal workflows should set the Authentik `steam_id`, `ckey` and
-`ss14_user_id` attributes. Require proof of ownership before setting a linked Wizden ID.
-Ensure OIDC userinfo returns matching claims, with the account UUID as `sub` for
-accounts without a ckey. Check the mapping before first use because IDs persist.
-Expose the launcher and client routes over HTTPS. Restrict `hasJoined` to the game
-server or proxy and verify the client IP seen by Rocket behind any reverse proxy.
+For every legacy identity independently verify the owner, set `cm_user_id` to the
+canonical lower-case, hyphenated Authentik UUID, and retain the existing game UUID.
+Leave `user_name` empty (SQL NULL) until a verified login populates it. A matching
+ckey alone is insufficient. New enrollment is blocked while any owner is NULL.
+Recheck both kinds of existing identity before reopening the service.
+
+Session rows last 90 seconds and can be confirmed once. Expose client routes over
+HTTPS. Restrict `hasJoined` to the game server or proxy and verify the client IP
+seen by Rocket behind any reverse proxy.
 
 For a database-backed regression test, load the schema into a disposable MariaDB
 database, set `CM14_TEST_DB` to its MySQL URL and run
 `cargo test --locked ticket_and_session_are_consumed_once -- --ignored` from `backend/`.
 This test writes temporary fixture rows and needs no external account.
+For an end-to-end broker test with simulated providers, use a fresh local test
+database on 127.0.0.1 with a name ending in `_test`. Adjust the database name
+in both CREATE DATABASE and USE when loading the schema. Install PyMySQL, set
+`CM14_TEST_DB`, run `cargo build --locked` and then `python tests/ss14_links.py`
+from `backend/`. Discard the test database afterwards.
 
 #### Discord Bot Integration
 

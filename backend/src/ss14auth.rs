@@ -1,41 +1,10 @@
-//! Space Station 14 authentication broker.
-//!
-//! Lets a Robust Toolbox (SS14) game server such as CM14 accept CM accounts as real logins
-//! while still accepting Space Wizards accounts. The game server's `auth.server` CVar is pointed
-//! at this module (`https://db.cm-ss13.com/api/ss14auth/`), which implements the two endpoints
-//! the engine calls:
-//!
-//! * `POST api/session/join` — called by the game *client* right before it connects, with the
-//!   one-use ticket from POST api/launch, or a legacy CM access token. The connection
-//!   hash is recorded for a short time.
-//! * `GET api/session/hasJoined?hash=…&userId=…` — called by the game *server* to confirm a
-//!   connecting player. A recorded hash is answered from our own records. Anything else is
-//!   answered "not valid", or, when `wizden_url` is configured, forwarded unchanged to Space
-//!   Wizards so the broker can also run on its own as a game server's only auth server.
-//!
-//! CM14 runs MultiAuthProxy (github.com/AU-14/MultiAuthProxy) as its auth server, which asks
-//! several auth servers at once. There this broker is simply one more entry in its list and
-//! forwarding stays off.
-//!
-//! Which SS14 identity a CM account gets is decided the first time it joins and then kept in
-//! `ss14_identities` for good:
-//!
-//! * a CM account with a Space Wizards account linked in the CM portal (the `ss14_user_id`
-//!   claim Authentik returns for the launcher) is that Wizden account, so the player is the
-//!   same person on the server whichever login they use;
-//! * any other CM account gets its own id, a UUID v5 derived from the ckey, and the ckey as its
-//!   username. No setup is needed on the player's side.
-//!
-//! Linking a Wizden account later does not change an identity that has already joined; an admin
-//! can change the row by hand if a player wants their history merged.
-//!
-//! `GET api/identity` (same `SS14Auth` header) tells the launcher which identity an account will
-//! play as, since the engine needs the user id before the game starts.
-//!
-//! Also implemented, for admins and for MultiAuthProxy's lookups: `GET api/query/name` and
-//! `GET api/query/userid` (same shape as Space Wizards'), and `GET user-by-ss14-id/<id>`, which
-//! returns the CM ckey behind an SS14 user id and requires the API bearer token.
-
+//! CM14 account broker. Resolve both login methods to an immutable Authentik UUID.
+//! Only the configured SS14 OAuth source can attest a Wizden UUID. Public profile
+//! lookups supply names only. See README.md for enrollment and migration.
+mod links;
+use links::account_for_token;
+pub use links::refresh_names;
+pub(crate) use links::revoke_link;
 use std::net::IpAddr;
 
 use base64::{
@@ -77,6 +46,8 @@ pub struct Ss14AuthConfig {
     /// Authentik userinfo endpoint used to validate CM access tokens. Defaults to
     /// `<authentik.base_url>/application/o/userinfo/`.
     pub userinfo_url: Option<String>,
+    /// Direct Wizden service, independent of multi-auth forwarding.
+    pub profile_url: Option<String>,
     /// Game server addresses allowed to call `hasJoined`. Empty allows any address.
     #[serde(default)]
     pub allowed_server_ips: Vec<IpAddr>,
@@ -171,12 +142,6 @@ pub struct JoinResponse {
 #[derive(Debug, Deserialize)]
 struct AuthentikUserInfo {
     sub: String,
-    #[serde(default)]
-    ckey: Option<String>,
-    #[serde(default)]
-    preferred_username: Option<String>,
-    #[serde(default)]
-    ss14_user_id: Option<String>,
 }
 
 /// Shape of `hasJoined` responses, matching Space Wizards' auth server so the engine can parse
@@ -251,6 +216,7 @@ pub struct QueryResponse {
 /// An SS14 identity for a CM account, as stored in `ss14_identities`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
+    pub user_name: String,
     pub ckey: String,
     pub ss14_user_id: String,
     pub source: String,
@@ -279,8 +245,8 @@ pub fn uuid_v5(namespace: &[u8; 16], name: &str) -> String {
 }
 
 /// The SS14 user id minted for a CM account without a linked Space Wizards account.
-pub fn cm_identity_id(ckey: &str) -> String {
-    uuid_v5(&CM_IDENTITY_NAMESPACE, &ckey.trim().to_ascii_lowercase())
+pub fn cm_identity_id(owner: &str) -> String {
+    uuid_v5(&CM_IDENTITY_NAMESPACE, &owner.trim().to_ascii_lowercase())
 }
 
 /// Lower-case hyphenated UUID, or `None` if the value is not one.
@@ -367,7 +333,14 @@ async fn fetch_userinfo(
     url: &str,
     token: &str,
 ) -> Result<AuthentikUserInfo, (Status, Json<Ss14AuthError>)> {
-    let response = reqwest::Client::new()
+    let url = reqwest::Url::parse(url).map_err(|_| links::invalid())?;
+    if url.scheme() != "https" && !(cfg!(debug_assertions) && url.host_str() == Some("127.0.0.1")) {
+        return Err(links::invalid());
+    }
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| links::invalid())?
         .get(url)
         .timeout(std::time::Duration::from_secs(10))
         .bearer_auth(token)
@@ -407,100 +380,6 @@ async fn fetch_userinfo(
     })
 }
 
-// Steam/Authenticate issues a CM database token. Never send it to OIDC userinfo.
-async fn steam_userinfo(
-    config: &Config,
-    db: &mut Connection<Cmapi>,
-    token: &str,
-) -> Result<AuthentikUserInfo, (Status, Json<Ss14AuthError>)> {
-    let invalid = || {
-        error(
-            Status::Unauthorized,
-            "invalid_token",
-            "Sign in through Steam again",
-        )
-    };
-    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid());
-    }
-    let steam_id = crate::token::validate_token(db, token)
-        .await
-        .map_err(|_| invalid())?;
-    let authentik = config.authentik.as_ref().ok_or_else(|| {
-        error(
-            Status::ServiceUnavailable,
-            "not_configured",
-            "Authentik is not configured",
-        )
-    })?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| {
-            error(
-                Status::InternalServerError,
-                "client_error",
-                "Cannot contact Authentik",
-            )
-        })?;
-    let user = crate::authentik::get_user_by_attribute(&client, authentik, "steam_id", &steam_id)
-        .await
-        .map_err(|_| invalid())?;
-    if !user.is_active || user.attributes["steam_id"].as_str() != Some(steam_id.as_str()) {
-        return Err(invalid());
-    }
-    Ok(AuthentikUserInfo {
-        sub: user.uuid.filter(|id| !id.is_empty()).ok_or_else(invalid)?,
-        preferred_username: Some(user.username),
-        ckey: user.attributes["ckey"].as_str().map(str::to_owned),
-        ss14_user_id: user.attributes["ss14_user_id"].as_str().map(str::to_owned),
-    })
-}
-
-/// The CM account behind a launcher token, with its SS14 identity resolved.
-async fn account_for_token(
-    config: &Config,
-    ss14: &Ss14AuthConfig,
-    db: &mut Connection<Cmapi>,
-    token: &str,
-) -> Result<(Identity, String), (Status, Json<Ss14AuthError>)> {
-    let info = match token.strip_prefix("steam:") {
-        Some(token) => steam_userinfo(config, db, token).await?,
-        None if token.starts_with("cm14_") => {
-            return Err(error(
-                Status::Unauthorized,
-                "invalid_token",
-                "A game ticket cannot start another session",
-            ));
-        }
-        None => fetch_userinfo(&userinfo_url(config, ss14)?, token).await?,
-    };
-
-    let ckey = info
-        .ckey
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| {
-            normalise_user_id(&info.sub).map_or_else(|| info.sub.clone(), |id| id.replace('-', ""))
-        });
-    if ckey.trim().is_empty() || ckey.len() > 64 {
-        return Err(error(
-            Status::Unauthorized,
-            "invalid_account",
-            "Invalid CM account",
-        ));
-    }
-    let user_name = ss14_username(
-        info.ckey.as_deref(),
-        info.preferred_username.as_deref(),
-        &info.sub,
-    );
-    let identity = resolve_identity(db, &ckey, info.ss14_user_id.as_deref()).await?;
-    Ok((identity, user_name))
-}
-
 /// GET /ss14auth/api/identity - the identity a CM account plays as (launcher, before launch)
 #[utoipa::path(
     get,
@@ -520,7 +399,7 @@ pub async fn identity(
     mut db: Connection<Cmapi>,
 ) -> Result<Json<IdentityResponse>, (Status, Json<Ss14AuthError>)> {
     let ss14 = ss14auth_config(config)?;
-    let (identity, user_name) = account_for_token(config, ss14, &mut db, &token.0).await?;
+    let (identity, user_name) = account_for_token(config, ss14, &mut db, &token.0, false).await?;
     Ok(Json(IdentityResponse {
         user_id: identity.ss14_user_id,
         user_name,
@@ -548,17 +427,26 @@ fn storage_error(_: sqlx::Error) -> (Status, Json<Ss14AuthError>) {
 /// Exchange an OIDC token or steam:<CM Steam access token> for one game connection.
 #[utoipa::path(
     post, path = "/api/ss14auth/api/launch", tag = "SS14 Auth",
-    responses((status = 200, description = "One-use game ticket", body = LaunchResponse)),
+    params(("create_cm" = Option<bool>, Query, description = "Explicitly create a separate CM-only profile")),
+    responses(
+        (status = 200, description = "One-use game ticket", body = LaunchResponse),
+        (status = 409, description = "Ownership conflict", body = Ss14AuthError),
+        (status = 410, description = "Restore original link", body = Ss14AuthError),
+        (status = 423, description = "Staff migration required", body = Ss14AuthError),
+        (status = 428, description = "Choose link or separate profile", body = Ss14AuthError),
+    ),
     security(("ss14_auth_token" = []))
 )]
-#[post("/api/launch")]
+#[post("/api/launch?<create_cm>")]
 pub async fn launch(
+    create_cm: Option<bool>,
     token: Ss14AuthToken,
     config: &State<Config>,
     mut db: Connection<Cmapi>,
 ) -> Result<Json<LaunchResponse>, (Status, Json<Ss14AuthError>)> {
     let ss14 = ss14auth_config(config)?;
-    let (identity, user_name) = account_for_token(config, ss14, &mut db, &token.0).await?;
+    let (identity, user_name) =
+        account_for_token(config, ss14, &mut db, &token.0, create_cm.unwrap_or(false)).await?;
     let ticket = format!("cm14_{}", crate::token::generate_secure_token());
     sqlx::query("DELETE FROM ss14_launch_tickets WHERE created_at <= NOW() - INTERVAL 5 MINUTE")
         .execute(&mut **db)
@@ -629,8 +517,14 @@ pub async fn session_join(
     let legacy = if token.0.starts_with("cm14_") {
         None
     } else {
-        Some(account_for_token(config, ss14, &mut db, &token.0).await?)
+        Some(account_for_token(config, ss14, &mut db, &token.0, false).await?)
     };
+    if legacy.is_none() {
+        let id: Option<String> = sqlx::query_scalar("SELECT ss14_user_id FROM ss14_launch_tickets WHERE digest=? AND created_at > NOW() - INTERVAL 5 MINUTE")
+            .bind(Sha256::digest(token.0.as_bytes()).to_vec()).fetch_optional(&mut **db).await.map_err(storage_error)?;
+        let id = id.ok_or_else(links::invalid)?;
+        links::verify_current(&mut db, config, &id).await?;
+    }
     let mut tx = db.begin().await.map_err(storage_error)?;
     let (user_id, user_name, ckey) = if let Some((identity, name)) = legacy {
         (identity.ss14_user_id, name, identity.ckey)
@@ -658,6 +552,7 @@ pub async fn session_join(
             .map_err(storage_error)?;
         account
     };
+    links::check_active(&mut tx, &user_id, &ckey).await?;
     sqlx::query(
         "INSERT INTO ss14_sessions (hash, ss14_user_id, user_name, ckey, hwid, created_at)
          VALUES (?, ?, ?, ?, ?, NOW())",
@@ -675,8 +570,11 @@ pub async fn session_join(
 }
 
 fn identity_from_row(row: &sqlx::mysql::MySqlRow) -> Identity {
-    let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
+    let created = row
+        .get::<Option<chrono::DateTime<chrono::Utc>>, _>("profile_created_at")
+        .unwrap_or_else(|| row.get("created_at"));
     Identity {
+        user_name: row.get("user_name"),
         ckey: row.get("ckey"),
         ss14_user_id: row.get("ss14_user_id"),
         source: row.get("source"),
@@ -690,61 +588,16 @@ async fn find_identity(
     value: &str,
 ) -> Result<Option<Identity>, (Status, Json<Ss14AuthError>)> {
     let sql = format!(
-        "SELECT ckey, ss14_user_id, CAST(source AS CHAR) AS source, created_at FROM ss14_identities WHERE {column} = ?"
+        "SELECT ckey, user_name, ss14_user_id, CAST(source AS CHAR) AS source, profile_created_at, created_at FROM ss14_identities WHERE {column} = ? AND suspended = FALSE AND cm_user_id IS NOT NULL AND user_name IS NOT NULL LIMIT 2"
     );
-    sqlx::query(&sql)
+    let rows = sqlx::query(&sql)
         .bind(value)
-        .fetch_optional(&mut ***db)
+        .fetch_all(&mut ***db)
         .await
-        .map(|row| row.as_ref().map(identity_from_row))
-        .map_err(|e| {
-            error(
-                Status::InternalServerError,
-                "database_error",
-                format!("Failed to look up identity: {e}"),
-            )
-        })
-}
-
-/// The SS14 identity for a CM account, created on first join and fixed from then on.
-async fn resolve_identity(
-    db: &mut Connection<Cmapi>,
-    ckey: &str,
-    linked_ss14_user_id: Option<&str>,
-) -> Result<Identity, (Status, Json<Ss14AuthError>)> {
-    if let Some(existing) = find_identity(db, "ckey", ckey).await? {
-        return Ok(existing);
-    }
-
-    let (ss14_user_id, source) = match linked_ss14_user_id.and_then(normalise_user_id) {
-        Some(linked) => (linked, "wizden"),
-        None => (cm_identity_id(ckey), "cm"),
-    };
-
-    // INSERT IGNORE so two simultaneous first joins (or a Wizden account already claimed by
-    // another ckey) do not fail; whatever is in the table afterwards is the answer.
-    sqlx::query(
-        "INSERT IGNORE INTO ss14_identities (ckey, ss14_user_id, source, created_at) VALUES (?, ?, ?, NOW())",
-    )
-    .bind(ckey)
-    .bind(&ss14_user_id)
-    .bind(source)
-    .execute(&mut ***db)
-    .await
-    .map_err(|e| {
-        error(
-            Status::InternalServerError,
-            "database_error",
-            format!("Failed to record identity: {e}"),
-        )
-    })?;
-
-    find_identity(db, "ckey", ckey).await?.ok_or_else(|| {
-        error(
-            Status::Conflict,
-            "identity_conflict",
-            "The linked Space Station 14 account is already used by another CM account",
-        )
+        .map_err(storage_error)?;
+    Ok(match rows.as_slice() {
+        [row] => Some(identity_from_row(row)),
+        _ => None,
     })
 }
 
@@ -801,9 +654,9 @@ pub async fn session_has_joined(
     // Serialize concurrent confirmations. Release the row lock before any upstream call.
     let mut tx = db.begin().await.map_err(storage_error)?;
     let row = sqlx::query(
-        "SELECT s.ss14_user_id, s.user_name, s.hwid, i.created_at
+        "SELECT s.ss14_user_id, s.user_name, s.hwid, i.profile_created_at, i.created_at
          FROM ss14_sessions s JOIN ss14_identities i ON i.ss14_user_id = s.ss14_user_id
-         WHERE s.hash = ? AND s.created_at > NOW() - INTERVAL ? SECOND FOR UPDATE",
+         WHERE s.hash = ? AND i.suspended = FALSE AND i.cm_user_id IS NOT NULL AND s.created_at > NOW() - INTERVAL ? SECOND FOR UPDATE",
     )
     .bind(&hash)
     .bind(SESSION_LIFETIME_SECONDS)
@@ -815,7 +668,9 @@ pub async fn session_has_joined(
         let user_name: String = row.get("user_name");
         let hwid: Option<String> = row.get("hwid");
 
-        let created: chrono::DateTime<chrono::Utc> = row.get("created_at");
+        let created = row
+            .get::<Option<chrono::DateTime<chrono::Utc>>, _>("profile_created_at")
+            .unwrap_or_else(|| row.get("created_at"));
         // The id the client claimed has to be the one its token belongs to.
         if !ss14_user_id.eq_ignore_ascii_case(userId.trim()) {
             return Ok(Json(HasJoinedResponse::invalid()));
@@ -926,126 +781,25 @@ pub async fn user_by_ss14_id(
         ));
     }
 
-    // Anyone who has joined through the broker is in our own table.
-    let known = match normalise_user_id(&ss14_user_id) {
-        Some(id) => find_identity(&mut db, "ss14_user_id", &id).await?,
-        None => None,
-    };
-    if let Some(identity) = known {
-        return Ok(Json(UserBySs14IdResponse {
-            ss14_user_id: identity.ss14_user_id,
-            user_name: ss14_username(Some(&identity.ckey), None, &identity.ckey),
-            ckey: identity.ckey,
-            source: identity.source,
-        }));
+    // Do not return a historical ckey for a revoked or pending link.
+    let id = normalise_user_id(&ss14_user_id).ok_or_else(links::missing)?;
+    let identity = find_identity(&mut db, "ss14_user_id", &id)
+        .await?
+        .ok_or_else(links::missing)?;
+    if identity.source == "wizden" {
+        links::verify_current(&mut db, config, &id).await?;
     }
-
-    // Otherwise a Space Wizards account linked in the portal that has not joined yet.
-    let authentik = config.authentik.as_ref().ok_or_else(|| {
-        error(
-            Status::InternalServerError,
-            "not_configured",
-            "Authentik is not configured",
-        )
-    })?;
-
-    // Linked accounts live in Authentik as OAuth source connections on the "ss14" source.
-    let url = format!(
-        "{}/api/v3/sources/user_connections/oauth/?source__slug=ss14&identifier={}",
-        authentik.base_url.trim_end_matches('/'),
-        urlencoding::encode(&ss14_user_id)
-    );
-    let response = reqwest::Client::new()
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", authentik.token))
-        .send()
-        .await
-        .map_err(|e| {
-            error(
-                Status::BadGateway,
-                "authentik_unreachable",
-                format!("Could not reach Authentik: {e}"),
-            )
-        })?;
-    if !response.status().is_success() {
-        return Err(error(
-            Status::BadGateway,
-            "authentik_error",
-            format!("Authentik returned HTTP {}", response.status()),
-        ));
-    }
-    let body: serde_json::Value = response.json().await.map_err(|e| {
-        error(
-            Status::BadGateway,
-            "authentik_error",
-            format!("Could not parse Authentik response: {e}"),
-        )
-    })?;
-
-    let Some(connection) = body["results"].as_array().and_then(|results| {
-        results
-            .iter()
-            .find(|c| c["identifier"].as_str() == Some(ss14_user_id.as_str()))
-    }) else {
-        return Err(error(
-            Status::NotFound,
-            "not_found",
-            "No CM account is linked to that SS14 account",
-        ));
-    };
-    let Some(user_pk) = connection["user"].as_i64() else {
-        return Err(error(
-            Status::NotFound,
-            "not_found",
-            "Linked account has no user",
-        ));
-    };
-
-    let user_url = format!(
-        "{}/api/v3/core/users/{}/",
-        authentik.base_url.trim_end_matches('/'),
-        user_pk
-    );
-    let user: serde_json::Value = reqwest::Client::new()
-        .get(&user_url)
-        .header("Authorization", format!("Bearer {}", authentik.token))
-        .send()
-        .await
-        .map_err(|e| {
-            error(
-                Status::BadGateway,
-                "authentik_unreachable",
-                format!("Could not reach Authentik: {e}"),
-            )
-        })?
-        .json()
-        .await
-        .map_err(|e| {
-            error(
-                Status::BadGateway,
-                "authentik_error",
-                format!("Could not parse Authentik user: {e}"),
-            )
-        })?;
-
-    let ckey = user["attributes"]["ckey"]
-        .as_str()
-        .or(user["username"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    let user_name = ss14_username(Some(&ckey), user["username"].as_str(), &user_pk.to_string());
-
     Ok(Json(UserBySs14IdResponse {
-        ss14_user_id,
-        ckey,
-        user_name,
-        source: "wizden".to_string(),
+        ss14_user_id: id,
+        ckey: identity.ckey,
+        user_name: identity.user_name,
+        source: identity.source,
     }))
 }
 
 fn query_response(identity: Identity) -> QueryResponse {
     QueryResponse {
-        user_name: ss14_username(Some(&identity.ckey), None, &identity.ckey),
+        user_name: identity.user_name,
         user_id: identity.ss14_user_id,
         patron_tier: None,
         created_time: identity.created_time,
@@ -1057,7 +811,7 @@ fn query_response(identity: Identity) -> QueryResponse {
     get,
     path = "/api/ss14auth/api/query/name",
     tag = "SS14 Auth",
-    params(("name" = String, Query, description = "SS14 username (the CM ckey)")),
+    params(("name" = String, Query, description = "Current SS14 username")),
     responses(
         (status = 200, description = "Identity", body = QueryResponse),
         (status = 404, description = "No CM account has joined under that name"),
@@ -1072,7 +826,7 @@ pub async fn query_name(
     if ckey.is_empty() || ckey.len() > MAX_USERNAME_LENGTH {
         return Err(Status::NotFound);
     }
-    match find_identity(&mut db, "ckey", &ckey).await {
+    match find_identity(&mut db, "user_name", &ckey).await {
         Ok(Some(identity)) => Ok(Json(query_response(identity))),
         Ok(None) => Err(Status::NotFound),
         Err((status, _)) => Err(status),
@@ -1216,6 +970,7 @@ mod tests {
             ss14auth: Some(Ss14AuthConfig {
                 wizden_url: None,
                 userinfo_url: None,
+                profile_url: None,
                 allowed_server_ips: vec![],
                 trust: 1.0,
             }),
@@ -1229,8 +984,9 @@ mod tests {
         let ckey = crate::token::generate_secure_token();
         let id = cm_identity_id(&ckey);
         let ticket = format!("cm14_{}", crate::token::generate_secure_token());
-        sqlx::query("INSERT INTO ss14_identities (ckey,ss14_user_id,source) VALUES (?,?,'cm')")
+        sqlx::query("INSERT INTO ss14_identities (ckey,ss14_user_id,source,cm_user_id,user_name) VALUES (?,?,'cm',?,'Marine')")
             .bind(&ckey)
+            .bind(&id)
             .bind(&id)
             .execute(&pool)
             .await
@@ -1302,6 +1058,7 @@ mod tests {
         let mut cfg = Ss14AuthConfig {
             wizden_url: Some("https://auth.spacestation14.com".into()),
             userinfo_url: None,
+            profile_url: None,
             allowed_server_ips: vec![],
             trust: 1.0,
         };
