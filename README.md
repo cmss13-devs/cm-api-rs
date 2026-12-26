@@ -92,23 +92,28 @@ webhook_secret = "discourse-webhook-secret"              # (optional) webhook au
 
 #### Space Station 14 Authentication Broker
 
+See the [staging and rollback guide](deploy/README.md) before enabling this section.
+
 Lets SS14 game servers (CM14) accept CM accounts as real logins alongside Space Wizards
 accounts, whether the player signed into the launcher with a password or through Steam.
-CM14's auth server is [MultiAuthProxy](https://github.com/AU-14/MultiAuthProxy), which asks
-several auth servers for every login; add this broker to its `AuthServers` list and restart it.
-Nothing changes on the game server itself:
+CM14's auth server is [MultiAuthProxy](https://github.com/cmss13-devs/MultiAuthProxy), which
+checks the last working provider and falls back to the configured upstreams.
+Include this broker once in the mounted `AuthServers` list and restart the proxy.
+Keep the game's `auth.server` pointed at MultiAuthProxy.
 
 ```json
-"AuthServers": [
-  "https://auth.spacestation14.com/",
-  "https://auth.playss14.com/",
-  "https://db.cm-ss13.com/api/ss14auth/"
-]
+{
+  "AuthServers": [
+    "https://auth.spacestation14.com/",
+    "https://db.cm-ss13.com/api/ss14auth/",
+    "https://auth.playss14.com/"
+  ]
+}
 ```
 
 ```toml
 [ss14auth]
-allowed_server_ips = ["203.0.113.10"]   # hosts allowed to call hasJoined (the proxy); empty = any
+allowed_server_ips = ["203.0.113.10"]   # hosts allowed to call hasJoined (the proxy), required when enabled
 # wizden_url = "https://auth.spacestation14.com/"  # only when used WITHOUT a multi-auth proxy:
 #                                                   # unknown logins are then forwarded to Space Wizards
 # userinfo_url = "https://auth.example.com/application/o/userinfo/"  # defaults to <authentik.base_url>/application/o/userinfo/
@@ -178,6 +183,10 @@ canonical lower-case, hyphenated Authentik UUID, and retain the existing game UU
 Leave `user_name` empty (SQL NULL) until a verified login populates it. A matching
 ckey alone is insufficient. New enrollment is blocked while any owner is NULL.
 Recheck both kinds of existing identity before reopening the service.
+
+GET `ready` checks broker enablement, schema and legacy owner bindings. GET
+`api/link-status` checks the current CM portal session or launcher credential
+against Authentik and Wizden without creating an identity or launch ticket.
 
 Session rows last 90 seconds and can be confirmed once. Expose client routes over
 HTTPS. Restrict `hasJoined` to the game server or proxy and verify the client IP

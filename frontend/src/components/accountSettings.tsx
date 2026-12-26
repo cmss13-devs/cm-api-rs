@@ -694,6 +694,51 @@ const sourceConfigs: Record<string, SourceConfig> = {
   },
 };
 
+const Ss14LinkCheck: React.FC<{ expectedId: string | null }> = ({ expectedId }) => {
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState("");
+
+  const verify = async () => {
+    setChecking(true);
+    setResult("");
+    try {
+      const response = await callApi("/ss14auth/api/link-status", { cache: "no-store" });
+      if (response.status === 423) {
+        setResult("A separate CM14 profile exists. Ask staff to review your progress before migrating.");
+        return;
+      }
+      if (response.status === 409 || response.status === 428) {
+        setResult("The account link needs review. Check the original SS14 account before playing.");
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const link = await response.json();
+      if (!expectedId || link.userId !== expectedId || typeof link.userName !== "string" ||
+          typeof link.registered !== "boolean") {
+        setResult("The link could not be matched. Refresh this page and check your SS14 account.");
+        return;
+      }
+      setResult(link.registered
+        ? `Wizden and your CM14 profile both match ${link.userName}.`
+        : `Wizden confirmed ${link.userName}. No CM14 broker profile has been created yet.`);
+    } catch {
+      setResult("Verification is unavailable. Try again later.");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-start gap-1 text-sm">
+      <button type="button" onClick={verify} disabled={checking}
+        className="text-blue-400 hover:underline disabled:opacity-50">
+        {checking ? "Checking..." : "Verify CM14 link"}
+      </button>
+      <span role="status" className="text-gray-300">{result}</span>
+    </div>
+  );
+};
+
 const LinkedSourceRow: React.FC<{
   source: LinkedOAuthSource;
   onUnlink: () => void;
@@ -748,7 +793,14 @@ const LinkedSourceRow: React.FC<{
         <span className="font-medium sm:w-24">{source.name}</span>
       </div>
       <div className="flex flex-row items-center gap-2 flex-1 min-w-0 pl-8 sm:pl-0">
-        <span className="text-gray-300 truncate">{getDisplayId()}</span>
+        {source.slug === "ss14" ? (
+          <div className="flex flex-col min-w-0 gap-1">
+            <span className="text-gray-300 break-all font-mono text-sm">{getDisplayId()}</span>
+            <Ss14LinkCheck key={source.identifier} expectedId={source.parsedId ?? null} />
+          </div>
+        ) : (
+          <span className="text-gray-300 truncate">{getDisplayId()}</span>
+        )}
         {externalLink && (
           <a
             href={externalLink}

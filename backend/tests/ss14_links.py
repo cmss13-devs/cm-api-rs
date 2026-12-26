@@ -122,6 +122,17 @@ class Mock(BaseHTTPRequestHandler):
                 "userName": state["name"],
                 "createdTime": "2021-07-01T02:03:04+00:00",
             }
+        elif url.path == "/stock/api/session/hasJoined":
+            q = parse_qs(url.query)
+            assert self.headers.get("Authorization") is None
+            if q["hash"] == [state.get("stock")] and q["userId"] == [uid]:
+                data = {
+                    "isValid": True,
+                    "userData": {"userName": state["name"], "userId": uid},
+                    "connectionData": {"hwids": [], "trust": 1},
+                }
+            else:
+                data = {"isValid": False}
         elif url.path == "/api/session/hasJoined":
             assert self.headers.get("Authorization") is None
             q = parse_qs(url.query)
@@ -166,8 +177,65 @@ def call(route, token=None, body=None, status=200):
     except HTTPError as err:
         resp = err
     assert resp.status == status, (route, resp.status, resp.read())
+    assert "no-store" in resp.headers.get("Cache-Control", "")
     if status == 200:
         return json.load(resp)
+
+
+def check_proxy(dll, tmp, log):
+    """Exercise a warm proxy across stock -> CM -> stock using a single UUID."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        listen = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    settings = {
+        "Listen": listen,
+        "AuthServers": [base + "/stock/", f"http://127.0.0.1:{port}/api/ss14auth/"],
+        "TimeoutMs": 2000,
+    }
+    Path(tmp, "authServers.json").write_text(json.dumps(settings))
+    proxy = subprocess.Popen(["dotnet", str(Path(dll).resolve())], cwd=tmp, stdout=log, stderr=log)
+
+    def confirm(raw):
+        challenge = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        path = f"/api/session/hasJoined?hash={challenge}&userId={uid}"
+        with urlopen(listen + path, timeout=8) as response:
+            return json.load(response)
+
+    try:
+        stock = os.urandom(32)
+        state["stock"] = base64.urlsafe_b64encode(stock).decode().rstrip("=")
+        for _ in range(60):
+            if proxy.poll() is not None:
+                raise RuntimeError("Proxy failed to start")
+            try:
+                assert confirm(stock)["userData"]["userId"] == uid
+                break
+            except OSError:
+                time.sleep(0.15)
+        else:
+            raise RuntimeError("Proxy startup timed out")
+        for credential in ("steam:" + tok, "test-oidc"):
+            auth = call("launch", credential, {})
+            raw = os.urandom(32)
+            call("session/join", auth["ticket"], {"hash": base64.b64encode(raw).decode()})
+            assert confirm(raw)["userData"]["userId"] == uid
+            with urlopen(listen + "/api/query/userid?userid=" + uid, timeout=8) as resp:
+                assert json.load(resp)["userName"] == state["name"]
+            assert confirm(stock)["userData"]["userId"] == uid
+            assert not confirm(raw)["isValid"]
+        print("Passed compiled proxy switch across stock, Steam and OIDC on one UUID")
+    finally:
+        proxy.terminate()
+        proxy.wait()
+
+
+def assert_ready(ready):
+    try:
+        response = urlopen(f"http://127.0.0.1:{port}/api/ss14auth/ready", timeout=5)
+    except HTTPError as err:
+        response = err
+    assert response.status == (200 if ready else 503)
+    assert json.load(response) == {"ready": ready}
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -198,9 +266,30 @@ allowed_server_ips=["127.0.0.1"]
                     time.sleep(0.15)
             call("launch", "steam:" + "0" * 64, {}, 401)
             print("Rejected invalid Steam and OIDC tokens")
+            assert_ready(True)
+            unbound = str(uuid.uuid4())
+            sql(
+                f"INSERT INTO ss14_identities (ckey,ss14_user_id,source) VALUES ('{unbound}','{unbound}','cm')"
+            )
+            try:
+                assert_ready(False)
+            finally:
+                sql(f"DELETE FROM ss14_identities WHERE ss14_user_id='{unbound}'")
+            assert_ready(True)
+            call("link-status", status=401)
+            for cred in ("steam:" + tok, "test-oidc"):
+                assert call("link-status", cred) == {
+                    "userId": uid,
+                    "userName": state["name"],
+                    "registered": False,
+                }
+            assert not sql(f"SELECT 1 FROM ss14_identities WHERE cm_user_id='{owner}'")
+            assert not sql(f"SELECT 1 FROM ss14_launch_tickets WHERE ss14_user_id='{uid}'")
+            print("Passed readiness, legacy guard and read-only link checks")
             for cred in ("steam:" + tok, "test-oidc"):
                 auth = call("launch", cred, {})
                 assert auth["userId"] == uid and auth["userName"] == state["name"]
+                assert call("link-status", cred)["registered"]
                 ticket = auth["ticket"]
                 assert ticket.startswith("cm14_")
                 h = b"\xfb\xff" + os.urandom(30)
@@ -232,6 +321,8 @@ allowed_server_ips=["127.0.0.1"]
                 == wiz
             )
             print("Passed Wizden forwarding")
+            if dll := os.getenv("CM14_PROXY_DLL"):
+                check_proxy(dll, tmp, log)
             expired = call("launch", "test-oidc", {})["ticket"]
             sql(
                 f"UPDATE ss14_launch_tickets SET created_at=NOW()-INTERVAL 6 MINUTE WHERE ss14_user_id='{uid}';"
@@ -280,12 +371,18 @@ allowed_server_ips=["127.0.0.1"]
             print("Passed revocation and original relink")
             owner = str(uuid.uuid4())
             state["ckey"] = "other" + secrets.token_hex(6)
+            call("link-status", "test-oidc", status=409)
             call("launch", "test-oidc", {}, 409)
             state["linked"] = None
+            call("link-status", "test-oidc", status=428)
             call("launch", "test-oidc", {}, 428)
             separate = call("launch?create_cm=true", "test-oidc", {})
             assert separate["userId"] not in (uid, wiz)
             state["linked"] = wiz
+            call("link-status", "test-oidc", status=423)
+            assert sql(
+                f"SELECT pending_user_id,suspended FROM ss14_identities WHERE cm_user_id='{owner}'"
+            ) == (None, 0)
             call("launch", "test-oidc", {}, 423)
             assert sql(
                 f"SELECT pending_user_id,suspended FROM ss14_identities WHERE cm_user_id='{owner}'"
@@ -309,6 +406,7 @@ allowed_server_ips=["127.0.0.1"]
             call("launch", "test-oidc", {}, 409)
             state["linked"] = str(uuid.uuid4())
             state["wrong"] = uid
+            call("link-status", "test-oidc", status=502)
             call("launch", "test-oidc", {}, 502)
             print("Passed reserved destination and mismatched profile rejection")
         finally:

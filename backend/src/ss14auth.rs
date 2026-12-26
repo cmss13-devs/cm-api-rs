@@ -1,7 +1,9 @@
 //! CM14 account broker. Resolve both login methods to an immutable Authentik UUID.
 //! Only the configured SS14 OAuth source can attest a Wizden UUID. Public profile
 //! lookups supply names only. See README.md for enrollment and migration.
+pub(crate) mod deployment;
 mod links;
+pub use deployment::{ready, validate_config};
 use links::account_for_token;
 pub use links::refresh_names;
 pub(crate) use links::revoke_link;
@@ -48,9 +50,12 @@ pub struct Ss14AuthConfig {
     pub userinfo_url: Option<String>,
     /// Direct Wizden service, independent of multi-auth forwarding.
     pub profile_url: Option<String>,
-    /// Game server addresses allowed to call `hasJoined`. Empty allows any address.
+    /// Game server or MultiAuthProxy addresses allowed to call `hasJoined`.
     #[serde(default)]
     pub allowed_server_ips: Vec<IpAddr>,
+    /// Only these immediate peers may supply the original address via X-Real-IP.
+    #[serde(default)]
+    pub trusted_proxy_ips: Vec<IpAddr>,
     /// Trust value reported for CM logins (the engine exposes it to content; 1.0 is "trusted").
     #[serde(default = "default_trust")]
     pub trust: f32,
@@ -100,7 +105,21 @@ impl<'r> FromRequest<'r> for ClientAddress {
     type Error = ();
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        Outcome::Success(ClientAddress(request.client_ip()))
+        let peer = request.remote().map(|addr| addr.ip().to_canonical());
+        let trusted = request
+            .rocket()
+            .state::<Config>()
+            .and_then(|config| config.ss14auth.as_ref())
+            .is_some_and(|cfg| peer.is_some_and(|ip| cfg.trusted_proxy_ips.contains(&ip)));
+        let caller = if trusted {
+            let mut values = request.headers().get("X-Real-IP");
+            let ip = values.next().and_then(|s| s.parse::<IpAddr>().ok());
+            ip.filter(|_| values.next().is_none())
+                .map(|ip| ip.to_canonical())
+        } else {
+            peer
+        };
+        Outcome::Success(ClientAddress(caller))
     }
 }
 
@@ -380,6 +399,47 @@ async fn fetch_userinfo(
     })
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStatus {
+    user_id: String,
+    user_name: String,
+    registered: bool,
+}
+
+/// Compare a signed-in player's verified OAuth connection with Wizden and the
+/// existing broker row. Never enroll, issue a ticket or change migration state.
+#[utoipa::path(
+    get, path = "/api/ss14auth/api/link-status", tag = "SS14 Auth",
+    responses(
+        (status = 200, description = "Verified personal link", body = LinkStatus),
+        (status = 401, description = "Sign in required"),
+        (status = 409, description = "Account conflict or suspended mapping"),
+        (status = 423, description = "Migration required"),
+        (status = 428, description = "No verified SS14 connection"),
+        (status = 502, description = "Provider lookup failed"),
+    ),
+    security(("session_cookie" = []), ("ss14_auth_token" = []))
+)]
+#[get("/api/link-status")]
+pub async fn link_status(
+    user: Option<crate::admin::AuthenticatedUser<crate::admin::Player>>,
+    token: Option<Ss14AuthToken>,
+    config: &State<Config>,
+    mut db: Connection<Cmapi>,
+) -> Result<Json<LinkStatus>, (Status, Json<Ss14AuthError>)> {
+    let cfg = ss14auth_config(config)?;
+    links::inspect(
+        config,
+        cfg,
+        &mut db,
+        user.map(|u| u.sub),
+        token.map(|t| t.0),
+    )
+    .await
+    .map(Json)
+}
+
 /// GET /ss14auth/api/identity - the identity a CM account plays as (launcher, before launch)
 #[utoipa::path(
     get,
@@ -634,7 +694,7 @@ pub async fn session_has_joined(
 ) -> Result<Json<HasJoinedResponse>, (Status, Json<Ss14AuthError>)> {
     let ss14 = ss14auth_config(config)?;
 
-    if !ss14.allowed_server_ips.is_empty() {
+    if !cfg!(debug_assertions) || !ss14.allowed_server_ips.is_empty() {
         let allowed = caller
             .0
             .is_some_and(|ip| ss14.allowed_server_ips.contains(&ip));
@@ -718,7 +778,10 @@ async fn forward_has_joined(
         query.push(("serverUrl", server_url.to_string()));
     }
 
-    let response = reqwest::Client::new()
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| links::invalid())?
         .get(format!("{wizden_base}api/session/hasJoined"))
         .query(&query)
         .timeout(std::time::Duration::from_secs(10))
@@ -971,6 +1034,7 @@ mod tests {
                 wizden_url: None,
                 userinfo_url: None,
                 profile_url: None,
+                trusted_proxy_ips: vec![],
                 allowed_server_ips: vec![],
                 trust: 1.0,
             }),
@@ -1059,6 +1123,7 @@ mod tests {
             wizden_url: Some("https://auth.spacestation14.com".into()),
             userinfo_url: None,
             profile_url: None,
+            trusted_proxy_ips: vec![],
             allowed_server_ips: vec![],
             trust: 1.0,
         };

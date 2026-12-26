@@ -1,0 +1,8 @@
+# Merge into the existing staging Api.toml. Replace the documentation IPs.
+# Keep the existing [authentik], [oidc], [steam], [host], [cors] and database settings.
+[ss14auth]
+allowed_server_ips = ["192.0.2.11"]  # actual MultiAuthProxy source IP
+# Only for a dedicated, trusted ingress that overwrites X-Real-IP on every request.
+# trusted_proxy_ips = ["192.0.2.12"]
+profile_url = "https://auth.spacestation14.com/"
+# No wizden_url here. MultiAuthProxy handles stock logins.

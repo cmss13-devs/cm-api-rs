@@ -113,6 +113,8 @@ impl Modify for SecurityAddon {
         // Two factor endpoints
         twofactor::twofactor_validate,
         // SS14 auth broker
+        ss14auth::deployment::ready,
+        ss14auth::link_status,
         ss14auth::identity,
         ss14auth::launch,
         ss14auth::session_join,
@@ -170,6 +172,7 @@ impl Modify for SecurityAddon {
             achievements::SetAchievementRequest,
             achievements::SetAchievementResponse,
             // SS14 auth schemas
+            ss14auth::LinkStatus,
             ss14auth::IdentityResponse,
             ss14auth::LaunchResponse,
             ss14auth::JoinRequest,

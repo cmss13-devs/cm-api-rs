@@ -131,14 +131,13 @@ async fn by_uuid(config: &Config, id: &str) -> ResultOf<Account> {
     Ok(result)
 }
 
-pub(super) async fn account_for_token(
+async fn authenticated_account(
     config: &Config,
     ss14: &Ss14AuthConfig,
     db: &mut Connection<Cmapi>,
     token: &str,
-    create_cm: bool,
-) -> ResultOf<(Identity, String)> {
-    let account = if let Some(token) = token.strip_prefix("steam:") {
+) -> ResultOf<Account> {
+    if let Some(token) = token.strip_prefix("steam:") {
         if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(invalid());
         }
@@ -152,14 +151,81 @@ pub(super) async fn account_for_token(
         if user.attributes["steam_id"].as_str() != Some(&steam) {
             return Err(invalid());
         }
-        account(config, user, Some(&steam)).await?
+        account(config, user, Some(&steam)).await
     } else {
         if token.starts_with("cm14_") {
             return Err(invalid());
         }
         let info = fetch_userinfo(&userinfo_url(config, ss14)?, token).await?;
-        by_uuid(config, &uuid(&info.sub)?).await?
+        by_uuid(config, &uuid(&info.sub)?).await
+    }
+}
+
+pub(super) async fn inspect(
+    config: &Config,
+    cfg: &Ss14AuthConfig,
+    db: &mut Connection<Cmapi>,
+    sub: Option<String>,
+    token: Option<String>,
+) -> ResultOf<LinkStatus> {
+    let a = if let Some(token) = token {
+        authenticated_account(config, cfg, db, &token).await?
+    } else {
+        by_uuid(config, &uuid(&sub.ok_or_else(invalid)?)?).await?
     };
+    let id = a.linked.ok_or_else(|| {
+        error(
+            Status::PreconditionRequired,
+            "link_required",
+            "Link Space Station 14 in CM account settings",
+        )
+    })?;
+    let registered: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT ss14_user_id,CAST(source AS CHAR),suspended FROM ss14_identities
+         WHERE cm_user_id=?",
+    )
+    .bind(&a.owner)
+    .fetch_optional(&mut ***db)
+    .await
+    .map_err(storage_error)?;
+    if let Some((current, source, suspended)) = &registered {
+        if source == "cm" {
+            return Err(migration());
+        }
+        if current != &id || *suspended {
+            return Err(conflict());
+        }
+    }
+    let conflict_row = sqlx::query(
+        "SELECT 1 FROM ss14_identities WHERE cm_user_id IS NULL OR
+         (cm_user_id<>? AND (ss14_user_id=? OR pending_user_id=? OR ckey=?)) LIMIT 1",
+    )
+    .bind(&a.owner)
+    .bind(&id)
+    .bind(&id)
+    .bind(&a.ckey)
+    .fetch_optional(&mut ***db)
+    .await
+    .map_err(storage_error)?;
+    if conflict_row.is_some() {
+        return Err(conflict());
+    }
+    let p = profile(cfg, &id).await?;
+    Ok(LinkStatus {
+        user_id: id,
+        user_name: p.user_name,
+        registered: registered.is_some(),
+    })
+}
+
+pub(super) async fn account_for_token(
+    config: &Config,
+    ss14: &Ss14AuthConfig,
+    db: &mut Connection<Cmapi>,
+    token: &str,
+    create_cm: bool,
+) -> ResultOf<(Identity, String)> {
+    let account = authenticated_account(config, ss14, db, token).await?;
     let identity = resolve(db, ss14, &account, create_cm).await?;
     let name = identity.user_name.clone();
     Ok((identity, name))

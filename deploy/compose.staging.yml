@@ -1,0 +1,26 @@
+# Use existing staging CM API config files, stored outside the build context.
+services:
+  cm-api:
+    build:
+      context: ..
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - type: bind
+        source: ${CM_API_TOML:?Set CM_API_TOML to the absolute staging Api.toml path}
+        target: /Api.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CM_ROCKET_TOML:?Set CM_ROCKET_TOML to the absolute staging Rocket.toml path}
+        target: /Rocket.toml
+        read_only: true
+        bind:
+          create_host_path: false
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
