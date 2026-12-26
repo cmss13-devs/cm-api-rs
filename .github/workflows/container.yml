@@ -11,7 +11,13 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  broker-tests:
+    uses: ./.github/workflows/broker-tests.yml
+    permissions:
+      contents: read
+
   build:
+    needs: broker-tests
     runs-on: ubuntu-latest
     permissions:
       contents: read

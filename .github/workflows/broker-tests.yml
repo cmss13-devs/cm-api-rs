@@ -1,0 +1,49 @@
+name: CM14 broker tests
+
+on:
+  workflow_call:
+
+jobs:
+  broker-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: local-test-only
+          MARIADB_DATABASE: cm14_test
+        ports:
+          - 127.0.0.1:3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      CM14_TEST_DB: mysql://root:local-test-only@127.0.0.1:3306/cm14_test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install isolated test tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cm14-test"
+          "$RUNNER_TEMP/cm14-test/bin/pip" install PyMySQL
+          sudo apt-get update && sudo apt-get install -y mariadb-client
+      - name: Prepare isolated database from the staging schema
+        env:
+          MYSQL_PWD: local-test-only
+        run: |
+          sed -n '/^CREATE TABLE steam_tokens /,/^).*ENGINE/p' schema/cmapi.sql | mariadb -h 127.0.0.1 -u root cm14_test
+          python3 ../deploy/fresh_schema.py | mariadb -h 127.0.0.1 -u root cm14_test
+      - name: Check ticket lifecycle and both sign-in routes
+        run: |
+          cargo test --locked
+          cargo test --locked ticket_and_session_are_consumed_once -- --ignored
+          cargo build --locked
+          "$RUNNER_TEMP/cm14-test/bin/python" tests/ss14_links.py
+      - name: Check release startup and confirmation permissions
+        run: |
+          cargo build --release --locked
+          "$RUNNER_TEMP/cm14-test/bin/python" tests/ss14_release.py
