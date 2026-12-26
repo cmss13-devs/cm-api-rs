@@ -73,6 +73,7 @@ mod new_players;
 mod openapi;
 mod player;
 mod spa;
+mod ss14auth;
 mod steam;
 mod stickyban;
 mod ticket;
@@ -103,7 +104,10 @@ impl Fairing for Cors {
         }
     }
 
-    async fn on_response<'r>(&self, _request: &'r Request<'_>, response: &mut Response<'r>) {
+    async fn on_response<'r>(&self, request: &'r Request<'_>, response: &mut Response<'r>) {
+        if request.uri().path().as_str().contains("/ss14auth/") {
+            response.set_header(Header::new("Cache-Control", "private, no-store"));
+        }
         response.set_header(Header::new(
             "Access-Control-Allow-Origin",
             self.allowed_origin.clone(),
@@ -186,6 +190,7 @@ struct Config {
     api_auth: Option<ApiAuthConfig>,
     discord_bot: Option<DiscordBotConfig>,
     steam: Option<steam::SteamConfig>,
+    ss14auth: Option<ss14auth::Ss14AuthConfig>,
     byond_hashes: Option<std::collections::HashMap<String, String>>,
 }
 
@@ -207,7 +212,10 @@ fn main() {
         if should_serve_docs_only() {
             let _ = build_docs_server().launch().await;
         } else {
-            let _ = build_rocket().await.launch().await;
+            if let Err(err) = build_rocket().await.launch().await {
+                eprintln!("CM API failed to launch: {err}");
+                std::process::exit(1);
+            }
         }
     });
 }
@@ -227,6 +235,10 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
     };
 
     let config: Config = figment.extract().expect("Failed to extract configuration");
+
+    if let Err(reason) = ss14auth::validate_config(&config) {
+        panic!("Invalid [ss14auth] configuration: {reason}");
+    }
 
     let allowed_origin = config
         .cors
@@ -266,6 +278,7 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
         .manage(connections::TraceCache::default())
         .attach(Cmdb::init())
         .attach(Cmapi::init())
+        .attach(AdHoc::on_liftoff("CM14 profile refresh", ss14auth::refresh_names))
         .attach(AdHoc::config::<Config>())
         .attach(Cors::new(allowed_origin));
 
@@ -402,6 +415,20 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
         .mount(
             format!("{}/Steam", base_url),
             routes![steam::authenticate, steam::get_my_persona],
+        )
+        .mount(
+            format!("{}/ss14auth", base_url),
+            routes![
+                ss14auth::ready,
+                ss14auth::link_status,
+                ss14auth::identity,
+                ss14auth::launch,
+                ss14auth::session_join,
+                ss14auth::session_has_joined,
+                ss14auth::user_by_ss14_id,
+                ss14auth::query_name,
+                ss14auth::query_userid
+            ],
         )
         .mount(
             format!("{}/ByondHash", base_url),

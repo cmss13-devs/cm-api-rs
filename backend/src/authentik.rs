@@ -3434,6 +3434,7 @@ pub async fn get_my_profile(
         .map(|source| {
             let parsed_id = match source.source.slug.as_str() {
                 "steam" => parse_steam_id(&source.identifier),
+                "ss14" => crate::utils::normalize_uuid(&source.identifier),
                 "discord" => Some(source.identifier.clone()),
                 "github" => Some(source.identifier.clone()),
                 "byond" => Some(
@@ -3549,6 +3550,7 @@ pub async fn unlink_my_source(
     user: AuthenticatedUser<Player>,
     config: &State<Config>,
     connection_pk: i64,
+    mut api_db: Option<Connection<crate::Cmapi>>,
 ) -> Result<Json<AuthentikSuccess>, (Status, Json<AuthentikError>)> {
     let authentik_config = config.authentik.as_ref().ok_or_else(|| {
         (
@@ -3602,6 +3604,17 @@ pub async fn unlink_my_source(
         })?;
 
     let source_name = connection.source.name.clone();
+    if config.ss14auth.is_some() && connection.source.slug == "ss14" {
+        let unavailable = || (
+            Status::ServiceUnavailable,
+            Json(AuthentikError {
+                error: "ss14_unavailable".to_string(),
+                message: "Unable to revoke CM14 sessions. Try again.".to_string(),
+            }),
+        );
+        crate::ss14auth::revoke_link(api_db.as_mut().ok_or_else(unavailable)?, &user.sub)
+            .await.map_err(|_| unavailable())?;
+    }
 
     unlink_oauth_source(&http_client, authentik_config, connection_pk)
         .await
