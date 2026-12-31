@@ -269,8 +269,7 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
         .attach(Cmdb::init())
         .attach(Cmapi::init())
         .attach(AdHoc::config::<Config>())
-        .attach(Cors::new(allowed_origin))
-        .attach(spa::ViewerIsolation);
+        .attach(Cors::new(allowed_origin));
 
     if let Some(client) = oidc_client {
         rocket_builder = rocket_builder.manage(client);

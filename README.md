@@ -115,7 +115,7 @@ ckey_key = "..."                                         # (optional) the game's
 public_url = "https://replays.example.com"               # (optional) where public rounds are also uploaded, with icons.pack beside them
 ```
 
-A round's replay is listed and served to everyone once the next round has started, and to staff while it is played. The Docker image serves the replay viewer at `/replay-viewer/`, built from `hry-gh/blackbox-sisyphe`'s `cmss13-planes` branch.
+A round's replay is listed and served to everyone once the next round has started, and to staff while it is played. The frontend links to the replay viewer at `/replay-viewer/`, which nginx proxies from `hry-gh/blackbox-sisyphe`'s GitHub Pages, built from its `cmss13-planes` branch.
 
 ### Rocket.toml
 
