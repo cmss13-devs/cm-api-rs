@@ -131,7 +131,9 @@ pub async fn list(
 
     if let (Some(newest), Some(oldest)) = (replays.first(), replays.last()) {
         let maps: Vec<(i64, Option<String>)> =
-            query_as("SELECT id, map_name FROM mc_round WHERE id BETWEEN ? AND ?")
+            query_as(
+                "SELECT CAST(round_id AS SIGNED), CAST(map_name AS CHAR) FROM rounds WHERE round_id BETWEEN ? AND ?",
+            )
                 .bind(oldest.round_id)
                 .bind(newest.round_id)
                 .fetch_all(&mut **db)
