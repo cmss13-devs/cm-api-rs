@@ -61,8 +61,8 @@ export const Replays: React.FC = () => {
 		<div className="flex flex-col gap-3">
 			<div className="flex flex-row gap-3 justify-between">
 				<div className="text-sm text-gray-400">
-					A round's replay is public once the next round starts.
-					{staff && " Staff also see the round being played."}
+					Replays are available once the next round begins.
+					{staff && " Staff see the current round and can follow along."}
 				</div>
 				<input
 					placeholder="Round ID or map"
