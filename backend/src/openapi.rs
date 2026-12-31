@@ -2,8 +2,8 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
 
 use crate::{
-    achievements, auth, byond, connections, discord, new_players, player, stickyban, ticket,
-    twofactor, whitelist,
+    achievements, auth, byond, connections, discord, new_players, player, replay, stickyban,
+    ticket, twofactor, whitelist,
 };
 
 /// Security scheme modifier to add authentication definitions
@@ -93,6 +93,10 @@ impl Modify for SecurityAddon {
         byond::round,
         byond::recent,
         byond::byond_hash,
+        // Replay endpoints
+        replay::list,
+        replay::file,
+        replay::unseal,
         // Discord endpoints
         discord::get_user_by_discord,
         discord::check_verified,
@@ -142,6 +146,10 @@ impl Modify for SecurityAddon {
             byond::ServersResponse,
             byond::Round,
             byond::ByondHashResponse,
+            // Replay schemas
+            replay::Replay,
+            replay::SealedCkey,
+            replay::UnsealRequest,
             // Discord schemas
             discord::DiscordError,
             discord::DiscordUserResponse,
@@ -162,6 +170,7 @@ impl Modify for SecurityAddon {
         (name = "whitelist", description = "Player whitelist management"),
         (name = "new_players", description = "New player tracking"),
         (name = "round", description = "Game round information (public)"),
+        (name = "replay", description = "Round replays (public once the next round starts)"),
         (name = "byond", description = "BYOND version verification (public)"),
         (name = "discord", description = "Discord integration"),
         (name = "achievements", description = "Steam achievements integration"),

@@ -55,6 +55,12 @@ export default function HomePage(): React.ReactElement {
         >
           View Public Ban History
         </Link>
+        <Link
+          to={"/replays"}
+          className="border border-[#555555] rounded p-3 cursor-pointer grow clicky"
+        >
+          Watch Round Replays
+        </Link>
 
         {user?.isStaff && (
           <>

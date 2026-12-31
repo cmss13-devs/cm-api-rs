@@ -106,6 +106,17 @@ WHITELIST_SYNTHETIC = ["synth-role-id"]                  # maps whitelist status
 WHITELIST_COMMANDER = ["co-role-id"]
 ```
 
+#### Replays
+
+```toml
+[replay]
+dir = "/replays"                                         # the game's data/replay, mounted read-only
+ckey_key = "..."                                         # (optional) the game's REPLAY_CKEY_KEY so staff see real ckeys
+public_url = "https://replays.example.com"               # (optional) where public rounds are also uploaded, with icons.pack beside them
+```
+
+A round's replay is listed and served to everyone once the next round has started, and to staff while it is played. The Docker image serves the replay viewer at `/replay-viewer/`, built from `hry-gh/blackbox-sisyphe`'s `cmss13-planes` branch.
+
 ### Rocket.toml
 
 ```toml

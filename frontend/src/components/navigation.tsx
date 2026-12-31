@@ -107,6 +107,11 @@ export function Navigation({ user, onLogout }: NavigationProps) {
           )}
         </NavDropdown>
 
+        <span className="text-gray-500">|</span>
+        <Link to="/replays" className="text-gray-300 hover:text-white hover:underline">
+          Replays
+        </Link>
+
         {user?.isStaff && (
           <>
             <span className="text-gray-500">|</span>
@@ -203,6 +208,9 @@ export function Navigation({ user, onLogout }: NavigationProps) {
           </Link>
           <Link to="/appeal" onClick={closeMobileMenu} className="text-gray-300 hover:text-white pl-2">
             Ban Appeal
+          </Link>
+          <Link to="/replays" onClick={closeMobileMenu} className="text-gray-300 hover:text-white pl-2">
+            Replays
           </Link>
           {user?.isStaff && (
             <Link to="/sticky" onClick={closeMobileMenu} className="text-gray-300 hover:text-white pl-2">

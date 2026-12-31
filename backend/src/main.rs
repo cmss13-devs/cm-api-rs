@@ -72,6 +72,7 @@ mod logging;
 mod new_players;
 mod openapi;
 mod player;
+mod replay;
 mod spa;
 mod steam;
 mod stickyban;
@@ -187,6 +188,7 @@ struct Config {
     discord_bot: Option<DiscordBotConfig>,
     steam: Option<steam::SteamConfig>,
     byond_hashes: Option<std::collections::HashMap<String, String>>,
+    replay: Option<replay::ReplayConfig>,
 }
 
 #[derive(Database)]
@@ -267,7 +269,8 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
         .attach(Cmdb::init())
         .attach(Cmapi::init())
         .attach(AdHoc::config::<Config>())
-        .attach(Cors::new(allowed_origin));
+        .attach(Cors::new(allowed_origin))
+        .attach(spa::ViewerIsolation);
 
     if let Some(client) = oidc_client {
         rocket_builder = rocket_builder.manage(client);
@@ -305,6 +308,10 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
                 player::add_known_alt,
                 player::remove_known_alt,
             ],
+        )
+        .mount(
+            format!("{}/Replay", base_url),
+            routes![replay::list, replay::unseal, replay::file],
         )
         .mount(
             format!("{}/Round", base_url),
