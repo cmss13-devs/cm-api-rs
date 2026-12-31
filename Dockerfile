@@ -13,6 +13,8 @@ RUN npm run build
 FROM rust:1.99.1-bookworm AS viewer-builder
 ARG WASM_BINDGEN_VERSION=0.2.130
 ARG WASM_BINDGEN_SHA256=9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f
+# clang and llvm-ar build zstd-sys's C for wasm32
+RUN apt-get update && apt-get install -y --no-install-recommends clang llvm && rm -rf /var/lib/apt/lists/*
 RUN rustup target add wasm32-unknown-unknown \
 	&& curl -sSfLo /tmp/wasm-bindgen.tar.gz https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz \
 	&& echo "${WASM_BINDGEN_SHA256}  /tmp/wasm-bindgen.tar.gz" | sha256sum -c - \
