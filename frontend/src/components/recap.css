@@ -1,6 +1,5 @@
-@import url("https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap");
+@font-face { font-family: "Share Tech Mono"; src: url("../assets/ShareTechMono.ttf"); font-display: swap; }
 
-/* Sizes are in --u, 1/1920 of the screen's width, so a page looks the same at any size. */
 .recap { container-type: inline-size; width: 100%; max-width: calc((100vh - 190px) * 16 / 9); margin: 0 auto; }
 .recap:fullscreen { max-width: none; display: grid; place-items: center; background: #000; }
 .recap:fullscreen .recap-screen { width: min(100vw, calc(100vh * 16 / 9)); --u: calc(min(100vw, 100vh * 16 / 9) / 1920); }
@@ -49,20 +48,27 @@
 .recap-bars > :nth-child(3n) { text-align: right; }
 .recap-bar { height: calc(34 * var(--u)); background: var(--colour); box-shadow: 0 0 calc(16 * var(--u)) rgba(var(--rgb), 0.5); }
 
+.recap-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: rgba(var(--rgb), 0.7); border: 1px solid rgba(var(--rgb), 0.7); }
+.recap-summary div { background: var(--bg); padding: calc(28 * var(--u)) calc(34 * var(--u)); }
+.recap-summary strong { display: block; font-weight: normal; font-size: calc(70 * var(--u)); line-height: 1.2; white-space: nowrap; }
+
 .recap-cover { align-items: center; text-align: center; }
 .recap-cover .recap-logo { width: calc(1050 * var(--u)); height: calc(131 * var(--u)); }
 .recap-cover .recap-big { letter-spacing: 0.08em; margin: calc(20 * var(--u)) -0.08em calc(20 * var(--u)) 0; }
 
-.recap-controls { display: flex; justify-content: center; align-items: center; gap: 1rem; margin-top: 1rem; }
-.recap-controls span { white-space: nowrap; }
+.recap-controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.75rem; margin-top: 1rem; }
+.recap-controls > * { white-space: nowrap; }
 .recap-controls button { border: 1px solid #555; border-radius: 4px; padding: 0.4rem 0.9rem; }
 .recap-controls button:hover { background: #333; }
 .recap:fullscreen .recap-controls { display: none; }
 
-/* phones: a taller screen with larger type */
+.recap-export { position: fixed; top: 0; left: -10000px; width: 1920px; }
+.recap-export .recap { max-width: none; background: #000; }
+
 @container (max-width: 640px) {
   .recap-screen { --u: calc(100cqw / 1060); --big: 165; aspect-ratio: 4 / 5; padding-inline: calc(64 * var(--u)); }
   .recap-facts { grid-auto-flow: row; gap: calc(26 * var(--u)); }
   .recap-bars > :nth-child(3n + 1) { max-width: calc(430 * var(--u)); }
+  .recap-summary { grid-template-columns: 1fr 1fr; }
   .recap-cover .recap-logo { width: calc(800 * var(--u)); height: calc(100 * var(--u)); }
 }

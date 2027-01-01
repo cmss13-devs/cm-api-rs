@@ -1,6 +1,8 @@
 import type React from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { callApi } from "../helpers/api";
+import { saveRecapImage } from "../helpers/recapImage";
+import { GlobalContext } from "../types/global";
 import type { AuthentikError } from "../types/authentik";
 import type { Count, RecapResponse } from "../types/recap";
 import "./recap.css";
@@ -243,6 +245,49 @@ const buildSlides = (recap: RecapResponse): Slide[] => {
     });
   }
 
+  const summary = (
+    [
+      [recap.minutesAlive, duration(recap.minutesAlive), "alive"],
+      [recap.minutesGhosting, duration(recap.minutesGhosting), "as a ghost"],
+      [recap.deaths, number(recap.deaths), plural(recap.deaths, "death")],
+      [recap.kills, number(recap.kills), plural(recap.kills, "kill")],
+      [
+        recap.mostKills?.kills ?? 0,
+        number(recap.mostKills?.kills ?? 0),
+        "most kills before dying",
+      ],
+      [recap.medals, number(recap.medals), plural(recap.medals, "medal")],
+    ] as [number, string, string][]
+  ).filter(([value]) => value > 0);
+
+  if (summary.length > 1) {
+    const favourites = [
+      recap.topRoles[0] && `Most played: ${recap.topRoles[0].name}`,
+      recap.topWeapons[0] && `Deadliest with: ${recap.topWeapons[0].name}`,
+      recap.topCauses[0] && `Killed most by: ${recap.topCauses[0].name}`,
+    ].filter(Boolean);
+    slides.push({
+      title: `${recap.ckey}'s totals`,
+      body: (
+        <>
+          <div className="recap-summary">
+            {summary.map(([, value, label]) => (
+              <div key={label}>
+                <strong>{value}</strong>
+                {label}
+              </div>
+            ))}
+          </div>
+          <div className="recap-note">
+            {favourites.map((line) => (
+              <div key={line}>{line}</div>
+            ))}
+          </div>
+        </>
+      ),
+    });
+  }
+
   return slides;
 };
 
@@ -250,7 +295,10 @@ export const Recap: React.FC = () => {
   const [recap, setRecap] = useState<RecapResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [current, setCurrent] = useState(0);
+  const [saving, setSaving] = useState(false);
   const container = useRef<HTMLDivElement>(null);
+  const screen = useRef<HTMLElement>(null);
+  const global = useContext(GlobalContext);
 
   useEffect(() => {
     const fetchRecap = async () => {
@@ -298,9 +346,27 @@ export const Recap: React.FC = () => {
 
   const slide = slides[current];
 
+  const saveImage = async () => {
+    if (!screen.current || saving) return;
+    setSaving(true);
+    try {
+      await saveRecapImage(
+        screen.current,
+        `cm-recap-${recap.ckey}-${current + 1}.png`
+      );
+    } catch (err) {
+      console.error("Failed to save recap image:", err);
+      global?.updateAndShowToast("Could not save the image.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="recap" ref={container}>
-      <section className={`recap-screen ${slide.theme ?? "green"}`}>
+      <section
+        ref={screen}
+        className={`recap-screen ${slide.theme ?? "green"}`}>
         <header style={slide.cover ? { visibility: "hidden" } : undefined}>
           <span>{slide.title}</span>
           <div className="recap-logo" />
@@ -323,6 +389,9 @@ export const Recap: React.FC = () => {
         </span>
         <button type="button" onClick={() => step(1)}>
           Next
+        </button>
+        <button type="button" onClick={saveImage} disabled={saving}>
+          {saving ? "Saving..." : "Save image"}
         </button>
         {document.fullscreenEnabled && (
           <button
