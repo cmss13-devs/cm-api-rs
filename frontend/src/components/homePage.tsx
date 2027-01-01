@@ -37,7 +37,7 @@ export default function HomePage(): React.ReactElement {
               to={"/recap"}
               className="border border-[#555555] rounded p-3 cursor-pointer grow clicky"
             >
-              My CM Replay
+              My CM Recap
             </Link>
                         <Link
               to={"/appeal"}

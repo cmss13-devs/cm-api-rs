@@ -122,7 +122,7 @@ const router = createBrowserRouter([
       {
         path: "/recap",
         element: <Recap />,
-        handle: { title: "CM Replay" },
+        handle: { title: "CM Recap" },
       },
       {
         path: "/replays",

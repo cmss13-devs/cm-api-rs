@@ -80,7 +80,7 @@ const buildSlides = (recap: RecapResponse): Slide[] => {
       body: (
         <>
           <div className="recap-logo" />
-          <div className="recap-big">REPLAY</div>
+          <div className="recap-big">RECAP</div>
           <div className="recap-after">{recap.ckey}</div>
         </>
       ),
@@ -293,7 +293,7 @@ export const Recap: React.FC = () => {
   }
 
   if (!recap) {
-    return <div>Loading your CM Replay...</div>;
+    return <div>Loading your CM Recap...</div>;
   }
 
   const slide = slides[current];
@@ -309,7 +309,7 @@ export const Recap: React.FC = () => {
           {slide.body}
         </main>
         <footer>
-          <span>CM Replay: {recap.ckey}, all time</span>
+          <span>CM Recap: {recap.ckey}, all time</span>
           <span>cm-ss13.com</span>
         </footer>
       </section>
