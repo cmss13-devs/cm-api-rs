@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -54,8 +54,8 @@ pub struct Replay {
     round_id: i64,
     /// The file to fetch from `/api/Replay/{file}`
     file: String,
-    /// Where the viewer should fetch it from once the round is public, when `public_url` is
-    /// set, otherwise from `/api/Replay/{file}`
+    /// Where the viewer should fetch it from once the round is public and in the bucket, when
+    /// `public_url` is set, otherwise from `/api/Replay/{file}`
     url: Option<String>,
     map_name: Option<String>,
     size: u64,
@@ -107,12 +107,14 @@ pub async fn list(
     let current = current_round(&mut db).await;
 
     let mut files: HashMap<String, (u64, i64)> = HashMap::new();
+    let mut in_bucket = HashSet::new();
     if replay_config.public_url.is_some()
         && let Ok(index) = tokio::fs::read(PathBuf::from(dir).join(BUCKET_INDEX)).await
         && let Ok(uploaded) = serde_json::from_slice::<Vec<Uploaded>>(&index)
     {
         for file in uploaded {
-            files.insert(file.path, (file.size, file.mod_time.timestamp()));
+            files.insert(file.path.clone(), (file.size, file.mod_time.timestamp()));
+            in_bucket.insert(file.path);
         }
     }
     let mut entries = tokio::fs::read_dir(dir).await.ok()?;
@@ -143,7 +145,7 @@ pub async fn list(
         let url = replay_config
             .public_url
             .as_ref()
-            .filter(|_| !live)
+            .filter(|_| !live && in_bucket.contains(&file))
             .map(|public| format!("{}/{file}", public.trim_end_matches('/')));
         replays.push(Replay {
             round_id,
