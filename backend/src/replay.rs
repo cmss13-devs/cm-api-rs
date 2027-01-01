@@ -9,7 +9,7 @@ use chacha20poly1305::{
 use rocket::{
     Request, State,
     http::{ContentType, Header, Status},
-    response::{self, Responder, Response},
+    response::{self, Redirect, Responder, Response},
     serde::json::Json,
 };
 use rocket_db_pools::Connection;
@@ -73,6 +73,13 @@ fn round_of(file: &str) -> Option<i64> {
     id.parse().ok()
 }
 
+async fn bucket_index(dir: &str) -> Vec<Uploaded> {
+    let Ok(index) = tokio::fs::read(PathBuf::from(dir).join(BUCKET_INDEX)).await else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&index).unwrap_or_default()
+}
+
 /// The newest round; every older one has ended, which is when its replay goes public.
 async fn current_round(db: &mut Connection<Cmdb>) -> Option<i64> {
     query_scalar::<_, Option<i64>>("SELECT MAX(id) FROM mc_round")
@@ -108,11 +115,8 @@ pub async fn list(
 
     let mut files: HashMap<String, (u64, i64)> = HashMap::new();
     let mut in_bucket = HashSet::new();
-    if replay_config.public_url.is_some()
-        && let Ok(index) = tokio::fs::read(PathBuf::from(dir).join(BUCKET_INDEX)).await
-        && let Ok(uploaded) = serde_json::from_slice::<Vec<Uploaded>>(&index)
-    {
-        for file in uploaded {
+    if replay_config.public_url.is_some() {
+        for file in bucket_index(dir).await {
             files.insert(file.path.clone(), (file.size, file.mod_time.timestamp()));
             in_bucket.insert(file.path);
         }
@@ -241,7 +245,8 @@ fn parse_range(range: &str, len: u64) -> Option<(u64, u64)> {
 
 /// Fetch a replay, or the icon pack every replay shares. A round's replay is public once the
 /// next round has started, before that only staff can fetch it. Answers `Range` requests,
-/// which is how the viewer follows a round still being recorded.
+/// which is how the viewer follows a round still being recorded. A replay moved to the bucket
+/// redirects there.
 #[utoipa::path(
     get,
     path = "/api/Replay/{file}",
@@ -250,6 +255,7 @@ fn parse_range(range: &str, len: u64) -> Option<(u64, u64)> {
     responses(
         (status = 200, description = "The file"),
         (status = 206, description = "The range asked for"),
+        (status = 301, description = "The replay has moved to the bucket"),
         (status = 404, description = "No such replay, or not public yet")
     )
 )]
@@ -259,17 +265,29 @@ pub async fn file(
     config: &State<Config>,
     staff: Option<AuthenticatedUser<Staff>>,
     file: &str,
-) -> Option<FileWindow> {
-    let dir = &config.replay.as_ref()?.dir;
+) -> Option<Result<FileWindow, Redirect>> {
+    let replay_config = config.replay.as_ref()?;
+    let dir = &replay_config.dir;
+    let path = PathBuf::from(dir).join(file);
     if file != ICON_PACK {
         let round_id = round_of(file)?;
         if !visible(round_id, current_round(&mut db).await, staff.is_some()) {
             return None;
         }
+        if let Some(public) = &replay_config.public_url
+            && !tokio::fs::try_exists(&path).await.unwrap_or(false)
+            && bucket_index(dir)
+                .await
+                .iter()
+                .any(|uploaded| uploaded.path == file)
+        {
+            return Some(Err(Redirect::moved(format!(
+                "{}/{file}",
+                public.trim_end_matches('/')
+            ))));
+        }
     }
-    Some(FileWindow {
-        path: PathBuf::from(dir).join(file),
-    })
+    Some(Ok(FileWindow { path }))
 }
 
 #[derive(Deserialize, ToSchema)]
