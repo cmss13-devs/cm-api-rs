@@ -35,6 +35,18 @@ pub struct ReplayConfig {
 }
 
 const ICON_PACK: &str = "icons.pack";
+/// Bucket files per `rclone lsjson`
+const BUCKET_INDEX: &str = "index.json";
+
+#[derive(Deserialize)]
+struct Uploaded {
+    #[serde(rename = "Path")]
+    path: String,
+    #[serde(rename = "Size")]
+    size: u64,
+    #[serde(rename = "ModTime")]
+    mod_time: chrono::DateTime<chrono::Utc>,
+}
 
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -93,16 +105,18 @@ pub async fn list(
     let replay_config = config.replay.as_ref()?;
     let dir = &replay_config.dir;
     let current = current_round(&mut db).await;
-    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
-    let mut replays = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let file = entry.file_name().to_string_lossy().into_owned();
-        let Some(round_id) = round_of(&file) else {
-            continue;
-        };
-        if !visible(round_id, current, staff.is_some()) {
-            continue;
+
+    let mut files: HashMap<String, (u64, i64)> = HashMap::new();
+    if replay_config.public_url.is_some()
+        && let Ok(index) = tokio::fs::read(PathBuf::from(dir).join(BUCKET_INDEX)).await
+        && let Ok(uploaded) = serde_json::from_slice::<Vec<Uploaded>>(&index)
+    {
+        for file in uploaded {
+            files.insert(file.path, (file.size, file.mod_time.timestamp()));
         }
+    }
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
         let Ok(meta) = entry.metadata().await else {
             continue;
         };
@@ -111,6 +125,20 @@ pub async fn list(
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_secs() as i64);
+        files.insert(
+            entry.file_name().to_string_lossy().into_owned(),
+            (meta.len(), modified),
+        );
+    }
+
+    let mut replays = Vec::new();
+    for (file, (size, modified)) in files {
+        let Some(round_id) = round_of(&file) else {
+            continue;
+        };
+        if !visible(round_id, current, staff.is_some()) {
+            continue;
+        }
         let live = current.is_none_or(|current| round_id >= current);
         let url = replay_config
             .public_url
@@ -122,7 +150,7 @@ pub async fn list(
             file,
             url,
             map_name: None,
-            size: meta.len(),
+            size,
             modified,
             live,
         });
