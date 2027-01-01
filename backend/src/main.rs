@@ -72,6 +72,7 @@ mod logging;
 mod new_players;
 mod openapi;
 mod player;
+mod recap;
 mod replay;
 mod spa;
 mod steam;
@@ -266,6 +267,7 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
     let mut rocket_builder = rocket::custom(figment)
         .manage(byond::ByondTopic::default())
         .manage(connections::TraceCache::default())
+        .manage(recap::RecapCache::default())
         .attach(Cmdb::init())
         .attach(Cmapi::init())
         .attach(AdHoc::config::<Config>())
@@ -307,6 +309,10 @@ async fn build_rocket() -> rocket::Rocket<rocket::Build> {
                 player::add_known_alt,
                 player::remove_known_alt,
             ],
+        )
+        .mount(
+            format!("{}/Recap", base_url),
+            routes![recap::get_my_recap],
         )
         .mount(
             format!("{}/Replay", base_url),

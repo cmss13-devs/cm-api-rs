@@ -33,6 +33,12 @@ export default function HomePage(): React.ReactElement {
             >
               View my Player Info
             </Link>
+            <Link
+              to={"/recap"}
+              className="border border-[#555555] rounded p-3 cursor-pointer grow clicky"
+            >
+              My CM Replay
+            </Link>
                         <Link
               to={"/appeal"}
               className="border border-[#555555] rounded p-3 cursor-pointer grow clicky"

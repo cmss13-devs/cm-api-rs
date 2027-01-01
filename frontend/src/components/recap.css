@@ -1,0 +1,68 @@
+@import url("https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap");
+
+/* Sizes are in --u, 1/1920 of the screen's width, so a page looks the same at any size. */
+.recap { container-type: inline-size; width: 100%; max-width: calc((100vh - 190px) * 16 / 9); margin: 0 auto; }
+.recap:fullscreen { max-width: none; display: grid; place-items: center; background: #000; }
+.recap:fullscreen .recap-screen { width: min(100vw, calc(100vh * 16 / 9)); --u: calc(min(100vw, 100vh * 16 / 9) / 1920); }
+
+.recap-screen {
+  --u: calc(100cqw / 1920);
+  --rgb: 0, 235, 78;
+  --colour: rgb(var(--rgb));
+  --bg: #0a120a;
+  --big: 250;
+  position: relative;
+  aspect-ratio: 16 / 9;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  padding: calc(66 * var(--u)) calc(100 * var(--u)) calc(56 * var(--u));
+  overflow: hidden;
+  font: calc(34 * var(--u)) / 1.35 "Share Tech Mono", monospace;
+  color: var(--colour);
+  text-shadow: 0 0 calc(14 * var(--u)) rgba(var(--rgb), 0.55);
+  background: radial-gradient(ellipse at center, rgba(var(--rgb), 0.11), transparent 72%), var(--bg);
+  border: max(2px, calc(4 * var(--u))) solid var(--colour);
+  border-radius: calc(64 * var(--u)) / calc(54 * var(--u));
+}
+.recap-screen.red { --rgb: 255, 98, 87; --bg: #140908; }
+.recap-screen.amber { --rgb: 255, 181, 46; --bg: #130e06; }
+
+/* scanlines and vignette */
+.recap-screen::before, .recap-screen::after { content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+.recap-screen::before { background: linear-gradient(transparent 50%, rgba(0, 0, 0, 0.25) 50%) 0 0 / 100% max(4px, calc(6 * var(--u))); }
+.recap-screen::after { box-shadow: inset 0 0 calc(190 * var(--u)) calc(30 * var(--u)) rgba(0, 0, 0, 0.62); }
+
+.recap-screen header, .recap-screen footer { display: flex; justify-content: space-between; align-items: center; }
+.recap-screen header { border-bottom: 1px solid rgba(var(--rgb), 0.7); padding-bottom: calc(22 * var(--u)); font-size: calc(36 * var(--u)); }
+.recap-screen footer { border-top: 1px solid rgba(var(--rgb), 0.7); padding-top: calc(20 * var(--u)); font-size: calc(28 * var(--u)); }
+.recap-logo { width: calc(402 * var(--u)); height: calc(50 * var(--u)); background: var(--colour); mask: url("../assets/cm-logo.png") center / contain no-repeat; mask-mode: luminance; }
+
+.recap-screen main { display: flex; flex-direction: column; justify-content: center; min-height: 0; }
+.recap-screen h2, .recap-after { font-size: calc(50 * var(--u)); line-height: 1.25; }
+.recap-big { font-size: calc(var(--big) * var(--u)); line-height: 1.1; letter-spacing: -0.03em; white-space: nowrap; }
+.recap-facts { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: calc(60 * var(--u)); margin-top: calc(56 * var(--u)); }
+.recap-facts strong { display: block; font-weight: normal; font-size: calc(76 * var(--u)); line-height: 1.15; }
+.recap-note { margin-top: calc(34 * var(--u)); }
+
+.recap-bars { display: grid; grid-template-columns: max-content 1fr max-content; align-items: center; gap: calc(18 * var(--u)) calc(26 * var(--u)); margin-top: calc(38 * var(--u)); }
+.recap-bars > :nth-child(3n + 1) { max-width: calc(620 * var(--u)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recap-bars > :nth-child(3n) { text-align: right; }
+.recap-bar { height: calc(34 * var(--u)); background: var(--colour); box-shadow: 0 0 calc(16 * var(--u)) rgba(var(--rgb), 0.5); }
+
+.recap-cover { align-items: center; text-align: center; }
+.recap-cover .recap-logo { width: calc(1050 * var(--u)); height: calc(131 * var(--u)); }
+.recap-cover .recap-big { letter-spacing: 0.08em; margin: calc(20 * var(--u)) -0.08em calc(20 * var(--u)) 0; }
+
+.recap-controls { display: flex; justify-content: center; align-items: center; gap: 1rem; margin-top: 1rem; }
+.recap-controls span { white-space: nowrap; }
+.recap-controls button { border: 1px solid #555; border-radius: 4px; padding: 0.4rem 0.9rem; }
+.recap-controls button:hover { background: #333; }
+.recap:fullscreen .recap-controls { display: none; }
+
+/* phones: a taller screen with larger type */
+@container (max-width: 640px) {
+  .recap-screen { --u: calc(100cqw / 1060); --big: 165; aspect-ratio: 4 / 5; padding-inline: calc(64 * var(--u)); }
+  .recap-facts { grid-auto-flow: row; gap: calc(26 * var(--u)); }
+  .recap-bars > :nth-child(3n + 1) { max-width: calc(430 * var(--u)); }
+  .recap-cover .recap-logo { width: calc(800 * var(--u)); height: calc(100 * var(--u)); }
+}

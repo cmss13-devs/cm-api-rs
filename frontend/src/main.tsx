@@ -18,6 +18,7 @@ import { TwoFactor } from "./components/twoFactor";
 import { BanAppeal } from "./components/banAppeal";
 import { LookupMenu } from "./components/userLookup";
 import { MultikeyTrace } from "./components/multikeyTrace";
+import { Recap } from "./components/recap";
 import { Replays } from "./components/replays";
 import { WhitelistMenu } from "./components/whitelistPanel";
 
@@ -117,6 +118,11 @@ const router = createBrowserRouter([
         loader: ({ params }) => {
           return params.ckey || "";
         },
+      },
+      {
+        path: "/recap",
+        element: <Recap />,
+        handle: { title: "CM Replay" },
       },
       {
         path: "/replays",

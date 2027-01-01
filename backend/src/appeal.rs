@@ -97,12 +97,12 @@ struct NoteRow {
     note_category: Option<i32>,
 }
 
-struct ResolvedUser {
-    ckey: String,
+pub struct ResolvedUser {
+    pub ckey: String,
     discord_id: Option<String>,
 }
 
-async fn resolve_user(
+pub async fn resolve_user(
     user: &AuthenticatedUser<Player>,
     authentik_config: &AuthentikConfig,
 ) -> Result<ResolvedUser, (Status, Json<AuthentikError>)> {
