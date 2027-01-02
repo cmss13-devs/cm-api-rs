@@ -1,5 +1,6 @@
 import type React from "react";
 import { useContext, useEffect, useState } from "react";
+import { useDebounce } from "use-debounce";
 import { apiPath, callApi } from "../helpers/api";
 import { GlobalContext } from "../types/global";
 
@@ -11,6 +12,11 @@ type Replay = {
 	size: number;
 	modified: number;
 	live: boolean;
+};
+
+type ReplayPage = {
+	replays: Replay[];
+	more: boolean;
 };
 
 const viewerPath = import.meta.env.VITE_REPLAY_VIEWER || "/replay-viewer/";
@@ -28,20 +34,61 @@ const viewerLink = (replay: Replay, staff: boolean): string => {
 	return `${viewerPath}?${params.toString()}`;
 };
 
-const megabytes = (bytes: number): string => `${(bytes / 1048576).toFixed(1)} MB`;
+const megabytes = (bytes: number): string =>
+	`${(bytes / 1048576).toFixed(1)} MB`;
+
+const fetchPage = (search: string, before?: number): Promise<ReplayPage> => {
+	const params = new URLSearchParams();
+	if (search) {
+		params.set("q", search);
+	}
+	if (before !== undefined) {
+		params.set("before", `${before}`);
+	}
+	const query = params.toString();
+	return callApi(`/Replay${query ? `?${query}` : ""}`).then((response) =>
+		response.ok ? response.json() : Promise.reject(),
+	);
+};
 
 export const Replays: React.FC = () => {
 	const staff = useContext(GlobalContext)?.user?.isStaff ?? false;
 	const [replays, setReplays] = useState<Replay[]>();
+	const [more, setMore] = useState(false);
+	const [loadingMore, setLoadingMore] = useState(false);
 	const [failed, setFailed] = useState(false);
 	const [search, setSearch] = useState("");
+	const [debouncedSearch] = useDebounce(search, 300);
 
 	useEffect(() => {
-		callApi("/Replay")
-			.then((response) => (response.ok ? response.json() : Promise.reject()))
-			.then((json: Replay[]) => setReplays(json))
-			.catch(() => setFailed(true));
-	}, []);
+		let current = true;
+		fetchPage(debouncedSearch)
+			.then((page) => {
+				if (current) {
+					setReplays(page.replays);
+					setMore(page.more);
+				}
+			})
+			.catch(() => current && setFailed(true));
+		return () => {
+			current = false;
+		};
+	}, [debouncedSearch]);
+
+	const loadMore = () => {
+		const last = replays?.[replays.length - 1];
+		if (!last) {
+			return;
+		}
+		setLoadingMore(true);
+		fetchPage(debouncedSearch, last.roundId)
+			.then((page) => {
+				setReplays((shown) => [...(shown ?? []), ...page.replays]);
+				setMore(page.more);
+			})
+			.catch(() => setFailed(true))
+			.finally(() => setLoadingMore(false));
+	};
 
 	if (failed) {
 		return "Replays are not available.";
@@ -49,13 +96,6 @@ export const Replays: React.FC = () => {
 	if (!replays) {
 		return "Loading...";
 	}
-
-	const shown = replays.filter(
-		(replay) =>
-			!search ||
-			`${replay.roundId}`.startsWith(search) ||
-			replay.mapName?.toLowerCase().includes(search.toLowerCase()),
-	);
 
 	return (
 		<div className="flex flex-col gap-3">
@@ -81,7 +121,7 @@ export const Replays: React.FC = () => {
 					</tr>
 				</thead>
 				<tbody>
-					{shown.map((replay) => (
+					{replays.map((replay) => (
 						<tr key={replay.file}>
 							<td>
 								{replay.roundId}
@@ -104,6 +144,19 @@ export const Replays: React.FC = () => {
 					))}
 				</tbody>
 			</table>
+			{replays.length === 0 && (
+				<div className="text-gray-400">No replays match.</div>
+			)}
+			{more && (
+				<button
+					type="button"
+					onClick={loadMore}
+					disabled={loadingMore}
+					className="self-center border border-[#3f3f3f] rounded p-2 cursor-pointer disabled:opacity-50"
+				>
+					{loadingMore ? "Loading..." : "Load more"}
+				</button>
+			)}
 		</div>
 	);
 };

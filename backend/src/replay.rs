@@ -93,22 +93,43 @@ fn visible(round_id: i64, current: Option<i64>, staff: bool) -> bool {
     staff || current.is_some_and(|current| round_id < current)
 }
 
-/// List replays: ones from rounds that have ended for everyone, and the round being played  for staff.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayPage {
+    /// Every file of each round on the page, newest round first
+    replays: Vec<Replay>,
+    /// If more replays are available
+    more: bool,
+}
+
+const PAGE_ROUNDS: usize = 50;
+const MAX_PAGE_ROUNDS: usize = 200;
+
+/// List replays, newest round first: ones from rounds that have ended for everyone, and the
+/// round being played for staff. A page holds `limit` rounds, with every file of each.
 #[utoipa::path(
     get,
     path = "/api/Replay",
     tag = "replay",
+    params(
+        ("limit" = Option<usize>, Query, description = "Rounds a page holds, 50 unless given, at most 200"),
+        ("before" = Option<i64>, Query, description = "Only rounds older than this one"),
+        ("q" = Option<String>, Query, description = "Only rounds whose id starts with it or whose map name contains it")
+    ),
     responses(
-        (status = 200, description = "Replays, newest round first", body = Vec<Replay>),
+        (status = 200, description = "A page of replays", body = ReplayPage),
         (status = 404, description = "Replays are not configured")
     )
 )]
-#[get("/")]
+#[get("/?<limit>&<before>&<q>")]
 pub async fn list(
     mut db: Connection<Cmdb>,
     config: &State<Config>,
     staff: Option<AuthenticatedUser<Staff>>,
-) -> Option<Json<Vec<Replay>>> {
+    limit: Option<usize>,
+    before: Option<i64>,
+    q: Option<&str>,
+) -> Option<Json<ReplayPage>> {
     let replay_config = config.replay.as_ref()?;
     let dir = &replay_config.dir;
     let current = current_round(&mut db).await;
@@ -137,49 +158,95 @@ pub async fn list(
         );
     }
 
-    let mut replays = Vec::new();
-    for (file, (size, modified)) in files {
-        let Some(round_id) = round_of(&file) else {
-            continue;
-        };
-        if !visible(round_id, current, staff.is_some()) {
-            continue;
-        }
-        let live = current.is_none_or(|current| round_id >= current);
-        let url = replay_config
-            .public_url
-            .as_ref()
-            .filter(|_| !live && in_bucket.contains(&file))
-            .map(|public| format!("{}/{file}", public.trim_end_matches('/')));
-        replays.push(Replay {
-            round_id,
-            file,
-            url,
-            map_name: None,
-            size,
-            modified,
-            live,
-        });
-    }
-    replays.sort_by(|a, b| b.round_id.cmp(&a.round_id).then(b.file.cmp(&a.file)));
+    let mut files: Vec<(i64, String, u64, i64)> = files
+        .into_iter()
+        .filter_map(|(file, (size, modified))| Some((round_of(&file)?, file, size, modified)))
+        .filter(|(round_id, ..)| {
+            visible(*round_id, current, staff.is_some())
+                && before.is_none_or(|before| *round_id < before)
+        })
+        .collect();
 
-    if let (Some(newest), Some(oldest)) = (replays.first(), replays.last()) {
-        let maps: Vec<(i64, Option<String>)> =
-            query_as(
-                "SELECT CAST(round_id AS SIGNED), CAST(map_name AS CHAR) FROM rounds WHERE round_id BETWEEN ? AND ?",
+    if let Some(q) = q.map(str::trim).filter(|q| !q.is_empty()) {
+        let mut matching: HashSet<i64> = files
+            .iter()
+            .map(|(round_id, ..)| *round_id)
+            .filter(|round_id| round_id.to_string().starts_with(q))
+            .collect();
+        if let (Some(oldest), Some(newest)) = (
+            files.iter().map(|(round_id, ..)| *round_id).min(),
+            files.iter().map(|(round_id, ..)| *round_id).max(),
+        ) {
+            let by_map: Vec<i64> = query_scalar(
+                "SELECT CAST(round_id AS SIGNED) FROM rounds WHERE round_id BETWEEN ? AND ? AND LOCATE(LOWER(?), LOWER(CAST(map_name AS CHAR))) > 0",
             )
-                .bind(oldest.round_id)
-                .bind(newest.round_id)
-                .fetch_all(&mut **db)
-                .await
-                .unwrap_or_default();
-        let maps: HashMap<i64, Option<String>> = maps.into_iter().collect();
-        for replay in &mut replays {
-            replay.map_name = maps.get(&replay.round_id).cloned().flatten();
+            .bind(oldest)
+            .bind(newest)
+            .bind(q)
+            .fetch_all(&mut **db)
+            .await
+            .unwrap_or_default();
+            matching.extend(by_map);
         }
+        files.retain(|(round_id, ..)| matching.contains(round_id));
     }
 
-    Some(Json(replays))
+    files.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let limit = limit.unwrap_or(PAGE_ROUNDS).clamp(1, MAX_PAGE_ROUNDS);
+    let mut rounds = Vec::new();
+    let mut cut = files.len();
+    for (index, (round_id, ..)) in files.iter().enumerate() {
+        if rounds.last() != Some(round_id) {
+            if rounds.len() == limit {
+                cut = index;
+                break;
+            }
+            rounds.push(*round_id);
+        }
+    }
+    let more = cut < files.len();
+    files.truncate(cut);
+
+    let mut maps: HashMap<i64, Option<String>> = HashMap::new();
+    if !rounds.is_empty() {
+        let placeholders = vec!["?"; rounds.len()].join(",");
+        let sql = format!(
+            "SELECT CAST(round_id AS SIGNED), CAST(map_name AS CHAR) FROM rounds WHERE round_id IN ({placeholders})"
+        );
+        let mut query = query_as::<_, (i64, Option<String>)>(&sql);
+        for round_id in &rounds {
+            query = query.bind(round_id);
+        }
+        maps = query
+            .fetch_all(&mut **db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    }
+
+    let replays = files
+        .into_iter()
+        .map(|(round_id, file, size, modified)| {
+            let live = current.is_none_or(|current| round_id >= current);
+            let url = replay_config
+                .public_url
+                .as_ref()
+                .filter(|_| !live && in_bucket.contains(&file))
+                .map(|public| format!("{}/{file}", public.trim_end_matches('/')));
+            Replay {
+                round_id,
+                map_name: maps.get(&round_id).cloned().flatten(),
+                file,
+                url,
+                size,
+                modified,
+                live,
+            }
+        })
+        .collect();
+
+    Some(Json(ReplayPage { replays, more }))
 }
 
 /// A file, or the part of it a `Range` header asks for, sent with exactly the length it had

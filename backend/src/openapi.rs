@@ -148,6 +148,7 @@ impl Modify for SecurityAddon {
             byond::ByondHashResponse,
             // Replay schemas
             replay::Replay,
+            replay::ReplayPage,
             replay::SealedCkey,
             replay::UnsealRequest,
             // Discord schemas
